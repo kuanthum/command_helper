@@ -313,7 +313,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             app.draw_item(&*(lp as *const DRAWITEMSTRUCT));
             return 1;
         }
-        WM_ERASEBKGND => return 1,
+        WM_ERASEBKGND => {
+            if hwnd == app.controls.list {
+                let mut rect = RECT::default();
+                GetClientRect(hwnd, &mut rect);
+                fill(wp as HDC, rect, BG);
+            }
+            return 1;
+        }
         WM_PAINT => app.paint(),
         WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
             SetTextColor(wp as HDC, TEXT);
@@ -625,7 +632,17 @@ impl App {
             SendMessageW(list, LB_SETCURSEL, selected.unwrap_or_default(), 0);
         }
         SendMessageW(list, WM_SETREDRAW, 1, 0);
-        InvalidateRect(list, null(), 0);
+        SetWindowPos(
+            list,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED,
+        );
+        InvalidateRect(list, null(), 1);
+        UpdateWindow(list);
         self.load_detail(keep_draft && selected.is_some());
         SendMessageW(
             list,
