@@ -1,0 +1,1956 @@
+#![allow(unsafe_op_in_unsafe_fn)]
+
+use std::{
+    cell::RefCell,
+    collections::BTreeSet,
+    mem::{size_of, size_of_val},
+    os::windows::process::CommandExt,
+    path::Path,
+    process::Command,
+    ptr::{null, null_mut},
+};
+
+use anyhow::{Context, Result, ensure};
+use command_helper::{
+    import_example,
+    store::{Preset, Run, Store, data_path},
+    template::{Entry, Resolved},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::DwmSetWindowAttribute, Gdi::*},
+    System::{DataExchange::*, LibraryLoader::GetModuleHandleW, Memory::*},
+    UI::{
+        Controls::{
+            DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, EM_SETREADONLY, MEASUREITEMSTRUCT,
+            ODS_FOCUS, ODS_SELECTED, SetWindowTheme,
+        },
+        HiDpi::GetDpiForSystem,
+        Shell::*,
+        WindowsAndMessaging::*,
+    },
+};
+use windows_sys::core::{BOOL, PCWSTR, w};
+
+const TRAY: u32 = WM_APP + 1;
+const TICK: usize = 1;
+const ALL_PROJECTS: &str = "Todos los proyectos";
+const ALL_CATEGORIES: &str = "Todas las categorías";
+const CLASS: PCWSTR = w!("CommandHelper.Desktop");
+
+const BG: COLORREF = rgb(15, 20, 31);
+const PANEL: COLORREF = rgb(23, 31, 46);
+const INPUT: COLORREF = rgb(12, 18, 30);
+const BORDER: COLORREF = rgb(43, 57, 79);
+const TEXT: COLORREF = rgb(237, 243, 254);
+const MUTED: COLORREF = rgb(164, 181, 207);
+const ACCENT: COLORREF = rgb(105, 232, 197);
+const ACTIVE: COLORREF = rgb(30, 63, 69);
+const INK: COLORREF = rgb(11, 35, 39);
+const ERROR: COLORREF = rgb(255, 173, 166);
+
+const PROJECT: usize = 100;
+const CATEGORY: usize = 101;
+const SEARCH: usize = 102;
+const LIST: usize = 103;
+const CWD: usize = 104;
+const VARIABLE: usize = 105;
+const VALUE: usize = 106;
+const CHOICE: usize = 107;
+const PREVIEW: usize = 108;
+const CATALOG: usize = 109;
+const HISTORY: usize = 110;
+const COPY: usize = 111;
+const RUN: usize = 112;
+const SAVE: usize = 113;
+const SETUP: usize = 114;
+const UNLINK: usize = 115;
+const AGENT_FILE: &str = "COMMAND_HELPER_AGENT.md";
+const AGENT_START: &str = "<!-- command-helper:start -->";
+const AGENT_END: &str = "<!-- command-helper:end -->";
+const TRAY_OPEN: usize = 120;
+const TRAY_EXIT: usize = 121;
+
+#[derive(Default)]
+struct Controls {
+    project: HWND,
+    category: HWND,
+    search: HWND,
+    list: HWND,
+    cwd: HWND,
+    variable: HWND,
+    value: HWND,
+    choice: HWND,
+    preview: HWND,
+    catalog: HWND,
+    history: HWND,
+    copy: HWND,
+    run: HWND,
+    save: HWND,
+    setup: HWND,
+    unlink: HWND,
+}
+
+struct Fonts {
+    body: HFONT,
+    bold: HFONT,
+    small: HFONT,
+    hero: HFONT,
+    title: HFONT,
+    code: HFONT,
+}
+
+struct App {
+    hwnd: HWND,
+    dpi: i32,
+    controls: Controls,
+    fonts: Fonts,
+    input_brush: HBRUSH,
+    icon: HICON,
+    tray_ready: bool,
+    restart_message: u32,
+    store: Store,
+    revision: i64,
+    entries: Vec<Entry>,
+    runs: Vec<Run>,
+    rows: Vec<usize>,
+    projects: Vec<String>,
+    categories: Vec<String>,
+    in_history: bool,
+    selected: Option<usize>,
+    active_variable: Option<String>,
+    preset: Preset,
+    resolved: Option<Resolved>,
+    status: (String, bool),
+}
+
+pub fn run() {
+    unsafe {
+        SetProcessDPIAware();
+        if let Err(error) = start() {
+            MessageBoxW(
+                null_mut(),
+                wide(&format!("{error:#}")).as_ptr(),
+                w!("Command Helper"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}
+
+unsafe fn start() -> Result<()> {
+    let mut store = Store::open()?;
+    if store.entries()?.is_empty() {
+        import_example(&mut store)?;
+    }
+    let instance = GetModuleHandleW(null());
+    let icon = make_icon();
+    let class = WNDCLASSW {
+        lpfnWndProc: Some(window_proc),
+        hInstance: instance,
+        lpszClassName: CLASS,
+        hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+        hIcon: icon,
+        ..Default::default()
+    };
+    check(
+        RegisterClassW(&class) != 0,
+        "No se pudo registrar la ventana",
+    )?;
+    let dpi = GetDpiForSystem().max(96) as i32;
+    let mut work_area = RECT::default();
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut work_area as *mut RECT).cast(), 0);
+    let available_width = work_area.right - work_area.left;
+    let available_height = work_area.bottom - work_area.top;
+    let width = scale(dpi, 1170).min(available_width.max(scale(dpi, 920)));
+    let height = scale(dpi, 800).min(available_height.max(scale(dpi, 720)));
+    let left = work_area.left + (available_width - width).max(0) / 2;
+    let top = work_area.top + (available_height - height).max(0) / 2;
+    let app = RefCell::new(App {
+        hwnd: null_mut(),
+        dpi,
+        controls: Controls::default(),
+        fonts: Fonts::new(dpi),
+        input_brush: CreateSolidBrush(INPUT),
+        icon,
+        tray_ready: false,
+        restart_message: RegisterWindowMessageW(w!("TaskbarCreated")),
+        store,
+        revision: -1,
+        entries: Vec::new(),
+        runs: Vec::new(),
+        rows: Vec::new(),
+        projects: Vec::new(),
+        categories: Vec::new(),
+        in_history: false,
+        selected: None,
+        active_variable: None,
+        preset: Preset::default(),
+        resolved: None,
+        status: (String::new(), false),
+    });
+    let hwnd = CreateWindowExW(
+        0,
+        CLASS,
+        w!("Command Helper"),
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+        left,
+        top,
+        width,
+        height,
+        null_mut(),
+        null_mut(),
+        instance,
+        (&app as *const RefCell<App>).cast(),
+    );
+    check(!hwnd.is_null(), "No se pudo crear la ventana")?;
+    let dark: BOOL = 1;
+    DwmSetWindowAttribute(
+        hwnd,
+        20,
+        (&dark as *const BOOL).cast(),
+        size_of::<BOOL>() as u32,
+    );
+    DwmSetWindowAttribute(
+        hwnd,
+        35,
+        (&BG as *const COLORREF).cast(),
+        size_of::<COLORREF>() as u32,
+    );
+    {
+        let mut state = app.borrow_mut();
+        if let Err(error) = state.reload(false) {
+            state.report(format!("{error:#}"), true);
+        }
+        state.layout();
+        state.tray_ready = state.tray(NIM_ADD);
+    }
+    SetTimer(hwnd, TICK, 900, None);
+    ShowWindow(hwnd, SW_SHOW);
+    UpdateWindow(hwnd);
+    let mut message = MSG::default();
+    loop {
+        let result = GetMessageW(&mut message, null_mut(), 0, 0);
+        if result <= 0 {
+            check(result == 0, "Falló el bucle de la ventana")?;
+            break;
+        }
+        if !(WM_KEYFIRST..=WM_KEYLAST).contains(&message.message)
+            || IsDialogMessageW(hwnd, &message) == 0
+        {
+            TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    UnregisterClassW(CLASS, instance);
+    Ok(())
+}
+
+unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let create = &*(lp as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, create.lpCreateParams as isize);
+    }
+    let state = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const RefCell<App>;
+    let Some(state) = state.as_ref() else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    if msg == WM_COMMAND && wp == SETUP {
+        // The picker runs a modal message loop and the parent must remain paintable.
+        let folder = App::pick_project_folder(hwnd);
+        if let Ok(mut app) = state.try_borrow_mut() {
+            match folder.and_then(|folder| folder.map(|root| app.configure_agent(root)).transpose())
+            {
+                Ok(Some(path)) => app.report(
+                    format!(
+                        "Proyecto configurado · Indicá al agente que lea {}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ),
+                    false,
+                ),
+                Ok(None) => {}
+                Err(error) => app.report(format!("{error:#}"), true),
+            }
+        }
+        invalidate(hwnd);
+        return 0;
+    }
+    let Ok(mut app) = state.try_borrow_mut() else {
+        return DefWindowProcW(hwnd, msg, wp, lp);
+    };
+    match msg {
+        WM_CREATE => {
+            app.hwnd = hwnd;
+            app.controls = Controls::new(hwnd, &app.fonts);
+        }
+        WM_SIZE => app.layout(),
+        WM_GETMINMAXINFO => {
+            let info = &mut *(lp as *mut MINMAXINFO);
+            info.ptMinTrackSize.x = scale(app.dpi, 920);
+            info.ptMinTrackSize.y = scale(app.dpi, 720);
+        }
+        WM_COMMAND => app.handle_command(wp & 0xffff, (wp >> 16) as u32),
+        WM_TIMER if wp == TICK => {
+            if IsWindowVisible(hwnd) != 0
+                && app
+                    .store
+                    .change_version()
+                    .is_ok_and(|version| version != app.revision)
+                && let Err(error) = app.reload(true)
+            {
+                app.report(format!("{error:#}"), true);
+            }
+        }
+        WM_MEASUREITEM => {
+            let item = &mut *(lp as *mut MEASUREITEMSTRUCT);
+            if item.CtlID as usize == LIST {
+                item.itemHeight = scale(app.dpi, 54) as u32;
+                return 1;
+            }
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        WM_DRAWITEM => {
+            app.draw_item(&*(lp as *const DRAWITEMSTRUCT));
+            return 1;
+        }
+        WM_ERASEBKGND => return 1,
+        WM_PAINT => app.paint(),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORSTATIC => {
+            SetTextColor(wp as HDC, TEXT);
+            SetBkColor(wp as HDC, INPUT);
+            return app.input_brush as LRESULT;
+        }
+        WM_CLOSE => {
+            if app.tray_ready {
+                ShowWindow(hwnd, SW_HIDE);
+            } else {
+                PostMessageW(hwnd, WM_COMMAND, TRAY_EXIT, 0);
+            }
+        }
+        TRAY => match lp as u32 {
+            WM_LBUTTONUP => app.open(),
+            WM_RBUTTONUP | WM_CONTEXTMENU => app.tray_menu(),
+            _ => {}
+        },
+        WM_DESTROY => {
+            KillTimer(hwnd, TICK);
+            app.tray(NIM_DELETE);
+            PostQuitMessage(0);
+        }
+        WM_NCDESTROY => {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        value if value != 0 && value == app.restart_message => {
+            app.tray_ready = app.tray(NIM_ADD);
+            if !app.tray_ready && IsWindowVisible(hwnd) == 0 {
+                app.open();
+            }
+        }
+        _ => return DefWindowProcW(hwnd, msg, wp, lp),
+    }
+    0
+}
+
+impl App {
+    unsafe fn handle_command(&mut self, id: usize, event: u32) {
+        match (id, event) {
+            (PROJECT, CBN_SELCHANGE) => {
+                self.fill_categories(None);
+                self.refresh_rows(None, false);
+            }
+            (CATEGORY, CBN_SELCHANGE) | (SEARCH, EN_CHANGE) => {
+                let key = self.selected_key();
+                self.refresh_rows(key.as_deref(), true);
+            }
+            (LIST, LBN_SELCHANGE) => {
+                let key = self.selected_key();
+                self.selected = index(self.controls.list, LB_GETCURSEL)
+                    .and_then(|row| self.rows.get(row))
+                    .copied();
+                if self.selected_key() != key {
+                    self.load_detail(false);
+                }
+            }
+            (CWD, EN_CHANGE) => {
+                let value = get_text(self.controls.cwd);
+                if self.entry().is_some_and(shared_root) {
+                    if value.is_empty() {
+                        self.preset.values.remove("project_root");
+                    } else {
+                        self.preset.values.insert("project_root".into(), value);
+                    }
+                    self.preset.cwd = None;
+                } else {
+                    self.preset.cwd = self
+                        .entry()
+                        .filter(|entry| value != entry.cwd)
+                        .map(|_| value);
+                }
+                self.refresh_preview();
+                self.layout();
+            }
+            (VARIABLE, CBN_SELCHANGE) => self.load_variable(),
+            (VALUE, EN_CHANGE) => self.update_value(get_text(self.controls.value)),
+            (CHOICE, CBN_SELCHANGE) => {
+                let choice = if index(self.controls.choice, CB_GETCURSEL) == Some(0) {
+                    String::new()
+                } else {
+                    combo_text(self.controls.choice)
+                };
+                self.update_value(choice);
+            }
+            (CATALOG | HISTORY, BN_CLICKED) => {
+                let in_history = id == HISTORY;
+                if self.in_history != in_history {
+                    self.in_history = in_history;
+                    if let Err(error) = self.reload(false) {
+                        self.report(format!("{error:#}"), true);
+                    }
+                }
+            }
+            (COPY, BN_CLICKED) => {
+                let command = self
+                    .resolved
+                    .as_ref()
+                    .map(|resolved| resolved.command.as_str())
+                    .or_else(|| self.entry().map(|entry| entry.command.as_str()));
+                if let Some(command) = command {
+                    let result = copy(self.hwnd, command);
+                    match result {
+                        Ok(()) => self.report(
+                            if self.resolved.is_some() {
+                                "Comando copiado"
+                            } else {
+                                "Plantilla copiada"
+                            },
+                            false,
+                        ),
+                        Err(error) => self.report(format!("{error:#}"), true),
+                    }
+                }
+            }
+            (RUN, BN_CLICKED) => {
+                if let Err(error) = self.launch() {
+                    self.report(format!("{error:#}"), true);
+                }
+            }
+            (SAVE, BN_CLICKED) => {
+                let result = self
+                    .entry()
+                    .cloned()
+                    .context("Seleccioná un comando")
+                    .and_then(|entry| self.store.save_preset(&entry, &self.preset));
+                match result {
+                    Ok(()) => self.report("Valores guardados", false),
+                    Err(error) => self.report(format!("{error:#}"), true),
+                }
+            }
+            (UNLINK, BN_CLICKED) => match self.unlink_project() {
+                Ok(()) => self.report(
+                    "Proyecto desasociado. El historial sigue disponible.",
+                    false,
+                ),
+                Err(error) => self.report(format!("{error:#}"), true),
+            },
+            (TRAY_OPEN, _) => self.open(),
+            (TRAY_EXIT, _) => {
+                KillTimer(self.hwnd, TICK);
+                self.tray(NIM_DELETE);
+                DestroyWindow(self.hwnd);
+                PostQuitMessage(0);
+            }
+            _ => {}
+        }
+    }
+
+    fn report(&mut self, text: impl Into<String>, error: bool) {
+        self.status = (text.into(), error);
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+    }
+
+    fn entry(&self) -> Option<&Entry> {
+        (!self.in_history)
+            .then(|| self.selected.and_then(|id| self.entries.get(id)))
+            .flatten()
+    }
+
+    fn history_item(&self) -> Option<&Run> {
+        self.in_history
+            .then(|| self.selected.and_then(|id| self.runs.get(id)))
+            .flatten()
+    }
+
+    fn selected_key(&self) -> Option<String> {
+        self.entry()
+            .map(|entry| entry.id.clone())
+            .or_else(|| self.history_item().map(|run| run.id.to_string()))
+    }
+
+    unsafe fn reload(&mut self, keep_draft: bool) -> Result<()> {
+        // Read the version first so an update during the reads is seen on the next tick.
+        let revision = self.store.change_version()?;
+        let key = keep_draft.then(|| self.selected_key()).flatten();
+        let project = combo_text(self.controls.project);
+        let category = combo_text(self.controls.category);
+        let entries = self.store.entries()?;
+        let runs = if self.in_history {
+            self.store.history(1000, None)?
+        } else {
+            Vec::new()
+        };
+        self.entries = entries;
+        self.runs = runs;
+        let registered = self.store.project_roots()?;
+        self.projects = unique(
+            self.entries
+                .iter()
+                .map(|entry| entry.project.as_str())
+                .chain(self.runs.iter().map(|run| run.project.as_str()))
+                .chain(registered.iter().map(|(name, _)| name.as_str())),
+        );
+        fill_combo(
+            self.controls.project,
+            Some(ALL_PROJECTS),
+            &self.projects,
+            Some(&project),
+        );
+        self.fill_categories(Some(&category));
+        self.refresh_rows(key.as_deref(), keep_draft);
+        self.revision = revision;
+        Ok(())
+    }
+
+    unsafe fn fill_categories(&mut self, selection: Option<&str>) {
+        let project = index(self.controls.project, CB_GETCURSEL)
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|id| self.projects.get(id));
+        self.categories = unique(
+            self.entries
+                .iter()
+                .map(|entry| (&entry.project, entry.category.as_str()))
+                .chain(
+                    self.runs
+                        .iter()
+                        .map(|run| (&run.project, run.category.as_str())),
+                )
+                .filter(|(name, _)| project.is_none_or(|project| project == *name))
+                .map(|(_, category)| category),
+        );
+        fill_combo(
+            self.controls.category,
+            Some(ALL_CATEGORIES),
+            &self.categories,
+            selection,
+        );
+    }
+
+    unsafe fn refresh_rows(&mut self, key: Option<&str>, keep_draft: bool) {
+        let project = index(self.controls.project, CB_GETCURSEL)
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|id| self.projects.get(id));
+        let category = index(self.controls.category, CB_GETCURSEL)
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|id| self.categories.get(id));
+        let search = searchable(&get_text(self.controls.search));
+        let matches = |name: &str, group: &str, fields: &[&str]| {
+            project.is_none_or(|value| value == name)
+                && category.is_none_or(|value| value == group)
+                && (search.is_empty()
+                    || fields
+                        .iter()
+                        .any(|field| searchable(field).contains(&search)))
+        };
+        self.rows = if self.in_history {
+            self.runs
+                .iter()
+                .enumerate()
+                .filter(|(_, run)| {
+                    matches(
+                        &run.project,
+                        &run.category,
+                        &[
+                            &run.title,
+                            &run.resolved.command,
+                            &run.resolved.cwd,
+                            &run.category,
+                            &run.project,
+                        ],
+                    )
+                })
+                .map(|(id, _)| id)
+                .collect()
+        } else {
+            self.entries
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| {
+                    matches(
+                        &entry.project,
+                        &entry.category,
+                        &[
+                            &entry.title,
+                            &entry.command,
+                            &entry.description,
+                            &entry.category,
+                            &entry.project,
+                            &entry.tags.join(" "),
+                        ],
+                    )
+                })
+                .map(|(id, _)| id)
+                .collect()
+        };
+        let list = self.controls.list;
+        let old_top = index(list, LB_GETTOPINDEX).unwrap_or_default();
+        SendMessageW(list, WM_SETREDRAW, 0, 0);
+        SendMessageW(list, LB_RESETCONTENT, 0, 0);
+        let mut selected = None;
+        for (row, id) in self.rows.iter().copied().enumerate() {
+            let (label, same) = if self.in_history {
+                (
+                    &self.runs[id].title,
+                    key == Some(self.runs[id].id.to_string().as_str()),
+                )
+            } else {
+                (&self.entries[id].title, key == Some(&self.entries[id].id))
+            };
+            SendMessageW(list, LB_ADDSTRING, 0, wide(label).as_ptr() as LPARAM);
+            if same {
+                selected = Some(row);
+            }
+        }
+        self.selected = self.rows.get(selected.unwrap_or_default()).copied();
+        if self.selected.is_some() {
+            SendMessageW(list, LB_SETCURSEL, selected.unwrap_or_default(), 0);
+        }
+        SendMessageW(list, WM_SETREDRAW, 1, 0);
+        InvalidateRect(list, null(), 0);
+        self.load_detail(keep_draft && selected.is_some());
+        SendMessageW(
+            list,
+            LB_SETTOPINDEX,
+            selected.map_or(0, |row| old_top.min(row)),
+            0,
+        );
+    }
+
+    unsafe fn load_detail(&mut self, keep_draft: bool) {
+        if let Some(entry) = self.entry().cloned() {
+            let old_variable = if keep_draft {
+                self.active_variable.clone()
+            } else {
+                None
+            };
+            if keep_draft {
+                self.preset
+                    .values
+                    .retain(|name, _| entry.variables.contains_key(name));
+            } else {
+                match self.store.preset(&entry) {
+                    Ok(preset) => self.preset = preset,
+                    Err(error) => {
+                        self.preset = Preset::default();
+                        self.report(format!("{error:#}"), true);
+                    }
+                }
+            }
+            let cwd = if shared_root(&entry) {
+                self.preset
+                    .values
+                    .get("project_root")
+                    .or(entry.variables["project_root"].default.as_ref())
+                    .map_or("", String::as_str)
+            } else {
+                self.preset.cwd.as_deref().unwrap_or(&entry.cwd)
+            };
+            set_text(self.controls.cwd, cwd);
+            let names = variable_names(&entry);
+            let labels: Vec<_> = names
+                .iter()
+                .map(|name| {
+                    let label = &entry.variables[*name].label;
+                    if label.is_empty() {
+                        (*name).clone()
+                    } else {
+                        label.clone()
+                    }
+                })
+                .collect();
+            let label = old_variable
+                .as_ref()
+                .and_then(|name| names.iter().position(|key| *key == name))
+                .map(|index| labels[index].as_str());
+            fill_combo(self.controls.variable, None, &labels, label);
+            self.load_variable();
+        } else {
+            self.active_variable = None;
+            self.preset = Preset::default();
+            if let Some(run) = self.history_item() {
+                set_text(self.controls.cwd, &run.resolved.cwd);
+            }
+        }
+        SendMessageW(
+            self.controls.cwd,
+            EM_SETREADONLY,
+            usize::from(self.in_history),
+            0,
+        );
+        self.refresh_preview();
+        self.layout();
+    }
+
+    unsafe fn load_variable(&mut self) {
+        let selected = index(self.controls.variable, CB_GETCURSEL);
+        self.active_variable = self.entry().and_then(|entry| {
+            selected.and_then(|id| variable_names(entry).get(id).map(|name| (*name).clone()))
+        });
+        if let Some((name, variable)) = self.active_variable.as_ref().and_then(|name| {
+            self.entry()
+                .and_then(|entry| entry.variables.get(name))
+                .map(|variable| (name, variable))
+        }) {
+            let value = self
+                .preset
+                .values
+                .get(name)
+                .or(variable.default.as_ref())
+                .map(String::as_str);
+            if variable.choices.is_empty() {
+                set_text(self.controls.value, value.unwrap_or_default());
+            } else {
+                fill_combo(
+                    self.controls.choice,
+                    Some("Elegí una opción"),
+                    &variable.choices,
+                    value,
+                );
+            }
+        }
+        self.layout();
+    }
+
+    unsafe fn update_value(&mut self, value: String) {
+        if let Some(name) = self.active_variable.clone() {
+            let variable = &self.entry().unwrap().variables[&name];
+            if variable.default.as_ref() == Some(&value)
+                || value.is_empty() && (variable.default.is_none() || !variable.choices.is_empty())
+            {
+                self.preset.values.remove(&name);
+            } else {
+                self.preset.values.insert(name, value);
+            }
+            self.refresh_preview();
+        }
+    }
+
+    unsafe fn refresh_preview(&mut self) {
+        let (preview, resolved, status) = if let Some(entry) = self.entry() {
+            match entry.render(self.preset.cwd.as_deref(), &self.preset.values) {
+                Ok(resolved) => {
+                    let status = if Path::new(&resolved.cwd).is_absolute() {
+                        (String::new(), false)
+                    } else {
+                        ("Ingresá una ruta absoluta para ejecutar".into(), true)
+                    };
+                    (resolved.command.clone(), Some(resolved), status)
+                }
+                Err(error) => {
+                    let message =
+                        if shared_root(entry) && get_text(self.controls.cwd).trim().is_empty() {
+                            "Ingresá la carpeta del proyecto".to_owned()
+                        } else {
+                            error.to_string()
+                        };
+                    (entry.command.clone(), None, (message, true))
+                }
+            }
+        } else if let Some(run) = self.history_item() {
+            (
+                run.resolved.command.clone(),
+                Some(run.resolved.clone()),
+                (run.error.clone().unwrap_or_default(), run.error.is_some()),
+            )
+        } else {
+            (String::new(), None, (String::new(), false))
+        };
+        self.resolved = resolved;
+        set_text(
+            self.controls.preview,
+            &preview.replace("\r\n", "\n").replace('\n', "\r\n"),
+        );
+        self.status = status;
+        invalidate(self.hwnd);
+    }
+
+    unsafe fn launch(&mut self) -> Result<()> {
+        let entry = self.entry().context("Seleccioná un comando")?;
+        let mut resolved = self.resolved.clone().context("Completá los parámetros")?;
+        let path = Path::new(&resolved.cwd);
+        ensure!(
+            path.is_absolute() && path.is_dir(),
+            "Elegí una ruta absoluta que exista"
+        );
+        resolved.cwd = path.to_string_lossy().into_owned();
+        let helper = std::env::current_exe()?.with_file_name("cmdh.exe");
+        ensure!(
+            helper.is_file(),
+            "cmdh.exe debe estar junto a command-helper.exe"
+        );
+        let id = self.store.start(entry, &resolved, true)?;
+        if let Err(error) = Command::new(&helper)
+            .args(["gui-run", &id.to_string()])
+            .creation_flags(0x0000_0010) // CREATE_NEW_CONSOLE
+            .spawn()
+        {
+            self.store.finish(id, None, Some(&error.to_string()))?;
+            return Err(error).context("No se pudo abrir la terminal");
+        }
+        self.report(format!("Terminal abierta · ejecución #{id}"), false);
+        Ok(())
+    }
+
+    unsafe fn pick_project_folder(hwnd: HWND) -> Result<Option<std::path::PathBuf>> {
+        let mut path = [0_u16; MAX_PATH as usize];
+        let mut display_name = [0_u16; MAX_PATH as usize];
+        let picker = BROWSEINFOW {
+            hwndOwner: hwnd,
+            pszDisplayName: display_name.as_mut_ptr(),
+            lpszTitle: w!("Seleccioná o escribí la carpeta del proyecto"),
+            ulFlags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NONEWFOLDERBUTTON,
+            ..Default::default()
+        };
+        use windows_sys::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+        };
+        ensure!(
+            CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32) >= 0,
+            "No se pudo abrir el selector de carpetas"
+        );
+        let selection = SHBrowseForFolderW(&picker);
+        if selection.is_null() {
+            CoUninitialize();
+            return Ok(None);
+        }
+        let valid = SHGetPathFromIDListW(selection, path.as_mut_ptr()) != 0;
+        CoTaskMemFree(selection.cast());
+        CoUninitialize();
+        ensure!(valid, "No se pudo leer la ruta seleccionada");
+        let end = path
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(path.len());
+        let root = std::path::PathBuf::from(String::from_utf16(&path[..end])?);
+        Ok(Some(root))
+    }
+
+    unsafe fn configure_agent(&mut self, root: std::path::PathBuf) -> Result<std::path::PathBuf> {
+        ensure!(root.is_dir(), "La carpeta seleccionada no existe");
+        let helper = std::env::current_exe()?.with_file_name("cmdh.exe");
+        ensure!(
+            helper.is_file(),
+            "cmdh.exe debe estar junto a command-helper.exe"
+        );
+        let quote = |value: &str| {
+            value
+                .replace('\'', "''")
+                .replace('‘', "‘‘")
+                .replace('’', "’’")
+        };
+        let helper = quote(&helper.to_string_lossy());
+        let db = quote(&data_path()?.to_string_lossy());
+        let project = root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("Este proyecto");
+        let roots = self.store.project_roots()?;
+        let project =
+            if let Some((name, _)) = roots.iter().find(|(_, path)| Path::new(path) == root) {
+                name.clone()
+            } else if roots.iter().any(|(name, _)| name == project) {
+                format!("{project} ({})", root.display())
+            } else {
+                project.to_owned()
+            };
+        let project_arg = quote(&project);
+        let cwd = quote(&root.to_string_lossy());
+        let block = format!(
+            r#"## Command Helper
+
+Command Helper conserva un historial de cómo se desarrolla y verifica este proyecto. El catálogo reúne comandos reutilizables por proyecto y categoría para que otra persona o agente pueda repetirlos. El historial conserva lo que realmente se ejecutó, incluso si el comando se repitió o falló.
+
+### Registrar comandos
+
+Registrá cada comando de terminal, incluidas lecturas, inspecciones, instalaciones, compilaciones, pruebas, diagnósticos y reintentos. Usá `capture` en la misma llamada que ejecuta el comando. Registra el intento antes de ejecutarlo y devuelve su código de salida.
+
+Usá el nombre de proyecto de los ejemplos y elegí la categoría según el propósito. Algunas categorías son Git y versiones, Compilación, Verificación, Inspección, Dependencias y Diagnóstico. Indicá el directorio real en `--cwd` y el shell real en `--shell` (`powershell`, `pwsh`, `cmd` o `bash`). Los ejemplos usan la raíz del proyecto.
+
+```powershell
+$env:COMMAND_HELPER_DB = '{db}'
+& '{helper}' capture --project '{project_arg}' --cwd '{cwd}' --shell powershell --category 'Inspección' --command 'Get-ChildItem'
+```
+
+Para comandos multilínea o con comillas complejas, usá `--command-file` con un archivo UTF-8. Usá `--command-file -` si enviás el texto por la entrada estándar.
+
+Si otra herramienta ya ejecutó un comando, o si la CLI no estaba disponible en ese momento, registralo con `record` cuando puedas. Conservá el texto exacto, el shell y el directorio efectivo. Incluí `--exit-code` si conocés el resultado. `record` guarda el intento sin volver a ejecutarlo.
+
+```powershell
+$env:COMMAND_HELPER_DB = '{db}'
+& '{helper}' record --project '{project_arg}' --cwd '{cwd}' --shell powershell --category 'Verificación' --exit-code 1 --command 'cargo test'
+```
+
+Las llamadas a APIs y las ediciones que no ejecutan un comando de shell quedan fuera del registro. Registrá las llamadas administrativas de `cmdh` solo cuando formen parte de lo que estás probando.
+
+### Reutilizar comandos
+
+Consultá el catálogo con `list` y las ejecuciones recientes con `history`, usando `--project` para ver este proyecto. Para convertir una entrada repetida en plantilla, exportala con `show`, conservá su `id`, editá sus parámetros y cargala con `put`. El historial mantiene los valores efectivos de cada ejecución. Reservá `--id` en `capture` y `record` para asociar variantes a una entrada conocida.
+
+Pasá credenciales y otros secretos mediante variables de entorno del shell y guardá únicamente la referencia en el comando.
+
+"#
+        );
+        let agent = root.join(AGENT_FILE);
+        let (start, end) = (AGENT_START, AGENT_END);
+        let managed = format!("{start}\n{}{end}", block.trim_start());
+        let existing = match std::fs::read_to_string(&agent) {
+            Ok(text) => Some(text),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => return Err(error).context("No se pudo leer COMMAND_HELPER_AGENT.md"),
+        };
+        if let Some(existing) = existing {
+            let (before, remainder) = existing
+                .split_once(start)
+                .context("COMMAND_HELPER_AGENT.md ya existe y pertenece al proyecto")?;
+            let (_, after) = remainder
+                .split_once(end)
+                .context("La sección de Command Helper está incompleta")?;
+            let updated = format!("{before}{managed}{after}");
+            if updated != existing {
+                std::fs::write(&agent, updated)?;
+            }
+        } else {
+            use std::io::Write;
+            writeln!(std::fs::File::create_new(&agent)?, "{managed}")?;
+        }
+        self.store
+            .register_project(&project, &root.to_string_lossy())?;
+        self.in_history = false;
+        set_text(self.controls.search, "");
+        self.reload(false)?;
+        fill_combo(
+            self.controls.project,
+            Some(ALL_PROJECTS),
+            &self.projects,
+            Some(&project),
+        );
+        self.fill_categories(None);
+        self.refresh_rows(None, false);
+        Ok(agent)
+    }
+
+    unsafe fn unlink_project(&mut self) -> Result<()> {
+        let name = index(self.controls.project, CB_GETCURSEL)
+            .and_then(|id| id.checked_sub(1))
+            .and_then(|id| self.projects.get(id))
+            .context("Seleccioná el proyecto que querés desasociar")?;
+        let (_, root) = self
+            .store
+            .project_roots()?
+            .into_iter()
+            .find(|(project, _)| project == name)
+            .context("El proyecto seleccionado no tiene una carpeta asociada")?;
+        let file = Path::new(&root).join(AGENT_FILE);
+        match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                if let Some((before, rest)) = text.split_once(AGENT_START) {
+                    let (_, after) = rest
+                        .split_once(AGENT_END)
+                        .context("La sección de Command Helper está incompleta")?;
+                    let remaining = format!("{before}{after}");
+                    if remaining.trim().is_empty() {
+                        std::fs::remove_file(&file)?;
+                    } else {
+                        std::fs::write(&file, remaining)?;
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("No se pudo leer {}", file.display()));
+            }
+        }
+        self.store.unregister_project(name)?;
+        self.reload(false)?;
+        Ok(())
+    }
+
+    unsafe fn open(&mut self) {
+        let action = if IsIconic(self.hwnd) != 0 {
+            SW_RESTORE
+        } else {
+            SW_SHOW
+        };
+        ShowWindow(self.hwnd, action);
+        SetForegroundWindow(self.hwnd);
+        if self
+            .store
+            .change_version()
+            .is_ok_and(|version| version != self.revision)
+            && let Err(error) = self.reload(true)
+        {
+            self.report(format!("{error:#}"), true);
+        }
+        invalidate(self.hwnd);
+    }
+
+    unsafe fn tray(&self, operation: u32) -> bool {
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: self.hwnd,
+            uID: 1,
+            uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
+            uCallbackMessage: TRAY,
+            hIcon: self.icon,
+            ..Default::default()
+        };
+        let tip = wide("Command Helper");
+        data.szTip[..tip.len()].copy_from_slice(&tip);
+        Shell_NotifyIconW(operation, &data) != 0
+    }
+
+    unsafe fn tray_menu(&self) {
+        let menu = CreatePopupMenu();
+        if menu.is_null() {
+            return;
+        }
+        AppendMenuW(menu, MF_STRING, TRAY_OPEN, w!("Abrir Command Helper"));
+        AppendMenuW(menu, MF_STRING, TRAY_EXIT, w!("Salir"));
+        let mut point = POINT::default();
+        GetCursorPos(&mut point);
+        SetForegroundWindow(self.hwnd);
+        let command = TrackPopupMenu(
+            menu,
+            TPM_RIGHTBUTTON | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            point.x,
+            point.y,
+            0,
+            self.hwnd,
+            null(),
+        );
+        DestroyMenu(menu);
+        if command != 0 {
+            PostMessageW(self.hwnd, WM_COMMAND, command as usize, 0);
+        }
+        PostMessageW(self.hwnd, WM_NULL, 0, 0);
+    }
+}
+
+impl Controls {
+    unsafe fn new(hwnd: HWND, fonts: &Fonts) -> Self {
+        let button = |id, label| {
+            child(
+                hwnd,
+                id,
+                w!("BUTTON"),
+                label,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                fonts.bold,
+            )
+        };
+        let edit = |id, style, font| child(hwnd, id, w!("EDIT"), "", WS_TABSTOP | style, font);
+        let combo = |id| {
+            child(
+                hwnd,
+                id,
+                w!("COMBOBOX"),
+                "",
+                WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+                fonts.body,
+            )
+        };
+        let catalog = button(CATALOG, "Catálogo");
+        let history = button(HISTORY, "Historial");
+        let project = combo(PROJECT);
+        let category = combo(CATEGORY);
+        let search = edit(SEARCH, ES_AUTOHSCROLL as u32, fonts.body);
+        let list = child(
+            hwnd,
+            LIST,
+            w!("LISTBOX"),
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | LBS_NOTIFY as u32
+                | LBS_OWNERDRAWFIXED as u32
+                | LBS_HASSTRINGS as u32
+                | LBS_NOINTEGRALHEIGHT as u32,
+            fonts.body,
+        );
+        let cwd = edit(CWD, ES_AUTOHSCROLL as u32, fonts.body);
+        let variable = combo(VARIABLE);
+        let value = edit(VALUE, ES_AUTOHSCROLL as u32, fonts.body);
+        let choice = combo(CHOICE);
+        let preview = edit(
+            PREVIEW,
+            WS_HSCROLL
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_READONLY as u32
+                | ES_AUTOHSCROLL as u32
+                | ES_AUTOVSCROLL as u32,
+            fonts.code,
+        );
+        let save = button(SAVE, "Guardar valores");
+        let setup = button(SETUP, "Configurar agente");
+        let unlink = button(UNLINK, "Desasociar proyecto");
+        let copy = button(COPY, "Copiar");
+        let run = button(RUN, "Ejecutar");
+        SendMessageW(search, EM_SETCUEBANNER, 0, w!("Buscar comandos…") as LPARAM);
+        SendMessageW(value, EM_SETCUEBANNER, 0, w!("Ingresá un valor…") as LPARAM);
+        for control in [search, cwd, value, preview] {
+            SendMessageW(control, EM_SETMARGINS, 3, (8 << 16) | 8);
+        }
+        Self {
+            project,
+            category,
+            search,
+            list,
+            cwd,
+            variable,
+            value,
+            choice,
+            preview,
+            catalog,
+            history,
+            copy,
+            run,
+            save,
+            setup,
+            unlink,
+        }
+    }
+}
+
+unsafe fn child(
+    parent: HWND,
+    id: usize,
+    class: PCWSTR,
+    label: &str,
+    style: u32,
+    font: HFONT,
+) -> HWND {
+    let control = CreateWindowExW(
+        0,
+        class,
+        wide(label).as_ptr(),
+        WS_CHILD | WS_VISIBLE | style,
+        0,
+        0,
+        0,
+        0,
+        parent,
+        id as HMENU,
+        GetModuleHandleW(null()),
+        null(),
+    );
+    SendMessageW(control, WM_SETFONT, font as WPARAM, 1);
+    SetWindowTheme(control, w!("DarkMode_Explorer"), null());
+    control
+}
+
+struct Layout {
+    width: i32,
+    height: i32,
+    right: i32,
+}
+
+impl App {
+    unsafe fn dimensions(&self) -> Layout {
+        let mut rect = RECT::default();
+        GetClientRect(self.hwnd, &mut rect);
+        let width = rect.right * 96 / self.dpi;
+        let height = rect.bottom * 96 / self.dpi;
+        let right = (width * 34 / 100).clamp(298, 390);
+        Layout {
+            width,
+            height,
+            right,
+        }
+    }
+
+    unsafe fn layout(&self) {
+        if self.controls.list.is_null() {
+            return;
+        }
+        let Layout {
+            width,
+            height,
+            right,
+        } = self.dimensions();
+        let panel = right + 22;
+        let col = panel + 24;
+        let content = width - col - 47;
+        let place = |control, x, y, w: i32, h: i32| {
+            MoveWindow(
+                control,
+                scale(self.dpi, x),
+                scale(self.dpi, y),
+                scale(self.dpi, w.max(1)),
+                scale(self.dpi, h.max(1)),
+                0,
+            );
+        };
+        let visible = |control, show| {
+            if (GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE != 0) != show {
+                ShowWindow(control, if show { SW_SHOWNA } else { SW_HIDE });
+            }
+        };
+        let selected = self.selected.is_some();
+        let catalog_item = selected && !self.in_history;
+        let has_var = self.active_variable.is_some();
+        let has_choices = self
+            .active_variable
+            .as_ref()
+            .zip(self.entry())
+            .is_some_and(|(name, entry)| !entry.variables[name].choices.is_empty());
+        place(self.controls.catalog, width - 244, 34, 100, 38);
+        place(self.controls.history, width - 135, 34, 105, 38);
+        place(self.controls.project, 30, 150, right - 32, 220);
+        place(self.controls.category, 30, 212, right - 32, 220);
+        place(self.controls.search, 30, 274, right - 32, 28);
+        place(self.controls.list, 30, 350, right - 32, height - 388);
+        place(self.controls.cwd, col + 1, 278, content - 2, 28);
+        place(self.controls.variable, col, 345, content / 2 - 8, 210);
+        place(
+            self.controls.value,
+            col + content / 2 + 9,
+            346,
+            content - content / 2 - 11,
+            28,
+        );
+        place(
+            self.controls.choice,
+            col + content / 2 + 8,
+            345,
+            content - content / 2 - 8,
+            210,
+        );
+        place(
+            self.controls.preview,
+            col + 1,
+            429,
+            content - 2,
+            height - 569,
+        );
+        place(self.controls.save, col, height - 107, 148, 39);
+        place(self.controls.setup, width - 408, 34, 154, 38);
+        place(self.controls.unlink, width - 590, 34, 172, 38);
+        let copy_x = if catalog_item {
+            width - 259
+        } else {
+            width - 161
+        };
+        place(self.controls.copy, copy_x, height - 107, 112, 39);
+        place(self.controls.run, width - 137, height - 107, 88, 39);
+        visible(self.controls.cwd, selected);
+        visible(self.controls.variable, catalog_item && has_var);
+        visible(self.controls.value, catalog_item && has_var && !has_choices);
+        visible(self.controls.choice, catalog_item && has_var && has_choices);
+        visible(self.controls.preview, selected);
+        visible(self.controls.copy, selected);
+        visible(self.controls.run, catalog_item);
+        visible(self.controls.save, catalog_item);
+        SendMessageW(
+            self.controls.list,
+            LB_SETITEMHEIGHT,
+            0,
+            scale(self.dpi, 54) as LPARAM,
+        );
+        invalidate(self.hwnd);
+    }
+
+    unsafe fn paint(&self) {
+        let mut paint = PAINTSTRUCT::default();
+        let target = BeginPaint(self.hwnd, &mut paint);
+        let Layout {
+            width,
+            height,
+            right,
+        } = self.dimensions();
+        if width < 1 || height < 1 {
+            EndPaint(self.hwnd, &paint);
+            return;
+        }
+        let dc = CreateCompatibleDC(target);
+        let buffer = CreateCompatibleBitmap(
+            target,
+            scale(self.dpi, width).max(paint.rcPaint.right),
+            scale(self.dpi, height).max(paint.rcPaint.bottom),
+        );
+        if dc.is_null() || buffer.is_null() {
+            self.paint_content(target, width, height, right);
+        } else {
+            let previous = SelectObject(dc, buffer);
+            self.paint_content(dc, width, height, right);
+            BitBlt(
+                target,
+                paint.rcPaint.left,
+                paint.rcPaint.top,
+                paint.rcPaint.right - paint.rcPaint.left,
+                paint.rcPaint.bottom - paint.rcPaint.top,
+                dc,
+                paint.rcPaint.left,
+                paint.rcPaint.top,
+                SRCCOPY,
+            );
+            SelectObject(dc, previous);
+        }
+        if !buffer.is_null() {
+            DeleteObject(buffer);
+        }
+        if !dc.is_null() {
+            DeleteDC(dc);
+        }
+        EndPaint(self.hwnd, &paint);
+    }
+
+    unsafe fn paint_content(&self, dc: HDC, width: i32, height: i32, right: i32) {
+        let area = |x, y, w, h| rect(self.dpi, x, y, w, h);
+        let label = |value: &str, x, y, w| {
+            draw_text(dc, self.fonts.small, MUTED, value, area(x, y, w, 21), LINE);
+        };
+        fill(dc, area(0, 0, width + 2, height + 2), BG);
+        fill(dc, area(0, 104, width + 2, 1), BORDER);
+        rounded(dc, area(30, 29, 47, 47), 11, self.dpi, ACTIVE, ACTIVE);
+        draw_text(
+            dc,
+            self.fonts.bold,
+            ACCENT,
+            ">_",
+            area(30, 29, 47, 47),
+            LINE | DT_CENTER,
+        );
+        draw_text(
+            dc,
+            self.fonts.hero,
+            TEXT,
+            "Command Helper",
+            area(91, 23, width - 335, 39),
+            LINE,
+        );
+        label("Comandos de desarrollo", 93, 64, width - 340);
+        label("Proyecto", 30, 124, right - 32);
+        label("Categoría", 30, 186, right - 32);
+        label("Buscar", 30, 249, right - 32);
+        rounded(
+            dc,
+            area(29, 273, right - 30, 30),
+            4,
+            self.dpi,
+            INPUT,
+            BORDER,
+        );
+        let total = self.rows.len();
+        let heading = match (self.in_history, total) {
+            (true, 1) => "1 ejecución".to_owned(),
+            (true, _) => format!("{total} ejecuciones"),
+            (false, 1) => "1 comando".to_owned(),
+            (false, _) => format!("{total} comandos"),
+        };
+        draw_text(
+            dc,
+            self.fonts.bold,
+            TEXT,
+            &heading,
+            area(30, 320, right - 32, 22),
+            LINE,
+        );
+        let left = right + 22;
+        let col = left + 24;
+        let content = width - col - 47;
+        rounded(
+            dc,
+            area(left, 121, width - left - 24, height - 158),
+            14,
+            self.dpi,
+            PANEL,
+            BORDER,
+        );
+        if self.selected.is_none() {
+            let empty_project = !self.in_history
+                && index(self.controls.project, CB_GETCURSEL)
+                    .and_then(|id| id.checked_sub(1))
+                    .and_then(|id| self.projects.get(id))
+                    .is_some_and(|project| {
+                        !self.entries.iter().any(|entry| &entry.project == project)
+                    });
+            let (title, hint) = if empty_project {
+                (
+                    "El proyecto todavía no tiene comandos",
+                    "Los comandos aparecerán cuando el agente los registre.",
+                )
+            } else {
+                (
+                    "No hay resultados",
+                    "Probá otra búsqueda o cambiá los filtros.",
+                )
+            };
+            draw_text(
+                dc,
+                self.fonts.title,
+                TEXT,
+                title,
+                area(col, 153, content, 45),
+                LINE,
+            );
+            label(hint, col, 206, content);
+            draw_text(
+                dc,
+                self.fonts.small,
+                if self.status.1 { ERROR } else { ACCENT },
+                &self.status.0,
+                area(col, 239, content, 24),
+                LINE,
+            );
+            return;
+        }
+        let (name, project, category, description, shell, variables) =
+            if let Some(entry) = self.entry() {
+                (
+                    entry.title.as_str(),
+                    entry.project.as_str(),
+                    entry.category.as_str(),
+                    entry.description.as_str(),
+                    entry.shell.executable(),
+                    variable_names(entry).len(),
+                )
+            } else {
+                let run = self.history_item().unwrap();
+                (
+                    run.title.as_str(),
+                    run.project.as_str(),
+                    run.category.as_str(),
+                    "",
+                    run.resolved.shell.executable(),
+                    0,
+                )
+            };
+        draw_text(
+            dc,
+            self.fonts.small,
+            ACCENT,
+            &format!("{project}  /  {category}"),
+            area(col, 144, content, 20),
+            LINE,
+        );
+        draw_text(
+            dc,
+            self.fonts.title,
+            TEXT,
+            name,
+            area(col, 169, content, 38),
+            LINE,
+        );
+        let history_summary;
+        let description = if let Some(run) = self.history_item() {
+            let code = run
+                .exit_code
+                .map_or_else(String::new, |code| format!("  ·  Código {code}"));
+            history_summary = format!(
+                "{}  ·  {}{}",
+                local_time(&run.started_at),
+                status_name(&run.status),
+                code
+            );
+            history_summary.as_str()
+        } else {
+            description
+        };
+        draw_text(
+            dc,
+            self.fonts.body,
+            MUTED,
+            description,
+            area(col, 213, content, 42),
+            DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        label(
+            if self.entry().is_some_and(shared_root) {
+                "Carpeta del proyecto"
+            } else {
+                "Directorio de trabajo"
+            },
+            col,
+            252,
+            content,
+        );
+        rounded(dc, area(col, 277, content, 30), 4, self.dpi, INPUT, BORDER);
+        if !self.in_history && variables > 0 {
+            let count = if variables == 1 {
+                "1 parámetro".into()
+            } else {
+                format!("{variables} parámetros")
+            };
+            label(&count, col, 319, content);
+            let choices = self
+                .active_variable
+                .as_ref()
+                .zip(self.entry())
+                .is_some_and(|(name, entry)| !entry.variables[name].choices.is_empty());
+            if !choices {
+                rounded(
+                    dc,
+                    area(col + content / 2 + 8, 345, content - content / 2 - 8, 30),
+                    4,
+                    self.dpi,
+                    INPUT,
+                    BORDER,
+                );
+            }
+        }
+        let preview_title = if self.in_history {
+            "Comando registrado"
+        } else if self.resolved.is_some() {
+            "Vista previa"
+        } else {
+            "Plantilla"
+        };
+        label(preview_title, col, 402, content);
+        draw_text(
+            dc,
+            self.fonts.small,
+            ACCENT,
+            shell,
+            area(col, 402, content, 21),
+            LINE | DT_RIGHT,
+        );
+        rounded(
+            dc,
+            area(col, 428, content, height - 567),
+            5,
+            self.dpi,
+            INPUT,
+            BORDER,
+        );
+        draw_text(
+            dc,
+            self.fonts.small,
+            if self.status.1 { ERROR } else { ACCENT },
+            &self.status.0,
+            area(col, height - 63, content, 21),
+            LINE,
+        );
+    }
+
+    unsafe fn draw_item(&self, item: &DRAWITEMSTRUCT) {
+        let id = item.CtlID as usize;
+        let focused = item.itemState & ODS_FOCUS != 0;
+        let rect = item.rcItem;
+        let dc = item.hDC;
+        if id == LIST {
+            fill(dc, rect, BG);
+            if let Some(&row) = self.rows.get(item.itemID as usize) {
+                let selected = item.itemState & ODS_SELECTED != 0;
+                let card = RECT {
+                    bottom: rect.bottom - scale(self.dpi, 4),
+                    ..rect
+                };
+                rounded(
+                    dc,
+                    card,
+                    8,
+                    self.dpi,
+                    if selected { ACTIVE } else { PANEL },
+                    if selected { ACCENT } else { PANEL },
+                );
+                let (title, meta, regular_font) = if self.in_history {
+                    let run = &self.runs[row];
+                    (
+                        run.title.as_str(),
+                        format!(
+                            "{}  ·  {}",
+                            local_time(&run.started_at),
+                            status_name(&run.status)
+                        ),
+                        true,
+                    )
+                } else {
+                    let entry = &self.entries[row];
+                    (
+                        entry.title.as_str(),
+                        entry.category.clone(),
+                        entry.title != entry.command,
+                    )
+                };
+                let text_area = |offset, height| RECT {
+                    left: rect.left + scale(self.dpi, 12),
+                    right: rect.right - scale(self.dpi, 10),
+                    top: rect.top + scale(self.dpi, offset),
+                    bottom: rect.top + scale(self.dpi, offset + height),
+                };
+                draw_text(
+                    dc,
+                    if regular_font {
+                        self.fonts.body
+                    } else {
+                        self.fonts.code
+                    },
+                    TEXT,
+                    title,
+                    text_area(5, 21),
+                    LINE,
+                );
+                draw_text(
+                    dc,
+                    self.fonts.small,
+                    if selected { ACCENT } else { MUTED },
+                    &meta,
+                    text_area(26, 18),
+                    LINE,
+                );
+            }
+            return;
+        }
+        let active = (id == CATALOG && !self.in_history) || (id == HISTORY && self.in_history);
+        let accent = id == RUN
+            && self
+                .resolved
+                .as_ref()
+                .is_some_and(|resolved| Path::new(&resolved.cwd).is_absolute());
+        let pressed = item.itemState & ODS_SELECTED != 0;
+        let (bg, fg) = if pressed {
+            (BORDER, TEXT)
+        } else if accent {
+            (ACCENT, INK)
+        } else if active {
+            (ACTIVE, ACCENT)
+        } else if id == RUN {
+            (PANEL, MUTED)
+        } else {
+            (PANEL, TEXT)
+        };
+        fill(
+            dc,
+            rect,
+            if matches!(id, CATALOG | HISTORY) {
+                BG
+            } else {
+                PANEL
+            },
+        );
+        rounded(
+            dc,
+            rect,
+            8,
+            self.dpi,
+            bg,
+            if focused {
+                ACCENT
+            } else if accent {
+                bg
+            } else {
+                BORDER
+            },
+        );
+        draw_text(
+            dc,
+            self.fonts.bold,
+            fg,
+            &get_text(item.hwndItem),
+            rect,
+            LINE | DT_CENTER,
+        );
+    }
+}
+
+const LINE: u32 = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+
+impl Fonts {
+    unsafe fn new(dpi: i32) -> Self {
+        let font = |size, weight, face| {
+            CreateFontW(
+                -scale(dpi, size),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                OUT_DEFAULT_PRECIS.into(),
+                CLIP_DEFAULT_PRECIS.into(),
+                CLEARTYPE_QUALITY.into(),
+                DEFAULT_PITCH.into(),
+                face,
+            )
+        };
+        Self {
+            body: font(15, 400, w!("Segoe UI")),
+            bold: font(15, 600, w!("Segoe UI")),
+            small: font(13, 500, w!("Segoe UI")),
+            hero: font(28, 650, w!("Segoe UI")),
+            title: font(24, 600, w!("Segoe UI")),
+            code: font(15, 400, w!("Consolas")),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        unsafe {
+            for font in [
+                self.body, self.bold, self.small, self.hero, self.title, self.code,
+            ] {
+                DeleteObject(font);
+            }
+        }
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        unsafe {
+            DeleteObject(self.input_brush);
+            DestroyIcon(self.icon);
+        }
+    }
+}
+
+unsafe fn make_icon() -> HICON {
+    // Draw the terminal mark in a 32px Windows icon with a transparent corner mask.
+    let mut pixels = [[0_u8; 4]; 32 * 32];
+    let mut mask = [0_u8; 32 * 4];
+    for y in 0_usize..32 {
+        for x in 0_usize..32 {
+            let dx = x.abs_diff(15).saturating_sub(9);
+            let dy = y.abs_diff(15).saturating_sub(9);
+            if dx * dx + dy * dy > 32 {
+                mask[(31 - y) * 4 + x / 8] |= 1 << (7 - x % 8);
+                continue;
+            }
+            let arrow = (8..=13).contains(&x) && (y.abs_diff(15) + x).abs_diff(13) <= 1;
+            let line = (16..=23).contains(&x) && (20..=22).contains(&y);
+            pixels[(31 - y) * 32 + x] = if arrow || line {
+                [197, 232, 105, 255]
+            } else {
+                [69, 63, 30, 255]
+            };
+        }
+    }
+    CreateIcon(
+        GetModuleHandleW(null()),
+        32,
+        32,
+        1,
+        32,
+        mask.as_ptr(),
+        pixels.as_ptr().cast(),
+    )
+}
+
+fn variable_names(entry: &Entry) -> Vec<&String> {
+    let mut names: Vec<_> = entry
+        .variables
+        .keys()
+        .filter(|name| !shared_root(entry) || name.as_str() != "project_root")
+        .collect();
+    names.sort_by_key(|name| name.as_str() != "project_root");
+    names
+}
+
+fn shared_root(entry: &Entry) -> bool {
+    entry.template
+        && entry.cwd == "{{project_root}}"
+        && entry
+            .variables
+            .get("project_root")
+            .is_some_and(|variable| variable.choices.is_empty())
+}
+
+fn local_time(value: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(value)
+        .map(|date| {
+            date.with_timezone(&chrono::Local)
+                .format("%d/%m · %H:%M")
+                .to_string()
+        })
+        .unwrap_or_else(|_| value.to_owned())
+}
+
+fn status_name(status: &str) -> &str {
+    match status {
+        "success" => "Completado",
+        "failed" => "Falló",
+        "error" => "Error al ejecutar",
+        "running" => "En ejecución",
+        "pending" => "Abriendo terminal",
+        "recorded" => "Registrado",
+        other => other,
+    }
+}
+
+fn searchable(value: &str) -> String {
+    value
+        .to_lowercase()
+        .replace('á', "a")
+        .replace('é', "e")
+        .replace('í', "i")
+        .replace('ó', "o")
+        .replace('ú', "u")
+}
+
+fn unique<'a>(values: impl Iterator<Item = &'a str>) -> Vec<String> {
+    values
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+    r as u32 | (g as u32) << 8 | (b as u32) << 16
+}
+
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain([0]).collect()
+}
+
+fn scale(dpi: i32, logical: i32) -> i32 {
+    (logical * dpi + 48) / 96
+}
+
+fn rect(dpi: i32, x: i32, y: i32, width: i32, height: i32) -> RECT {
+    RECT {
+        left: scale(dpi, x),
+        top: scale(dpi, y),
+        right: scale(dpi, x + width),
+        bottom: scale(dpi, y + height),
+    }
+}
+
+unsafe fn invalidate(hwnd: HWND) {
+    RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+unsafe fn fill(dc: HDC, rect: RECT, color: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    FillRect(dc, &rect, brush);
+    DeleteObject(brush);
+}
+
+unsafe fn rounded(dc: HDC, rect: RECT, radius: i32, dpi: i32, color: COLORREF, border: COLORREF) {
+    let brush = CreateSolidBrush(color);
+    let pen = CreatePen(PS_SOLID, 1, border);
+    let old_brush = SelectObject(dc, brush);
+    let old_pen = SelectObject(dc, pen);
+    let diameter = scale(dpi, radius * 2);
+    RoundRect(
+        dc,
+        rect.left,
+        rect.top,
+        rect.right,
+        rect.bottom,
+        diameter,
+        diameter,
+    );
+    SelectObject(dc, old_pen);
+    SelectObject(dc, old_brush);
+    DeleteObject(pen);
+    DeleteObject(brush);
+}
+
+unsafe fn draw_text(
+    dc: HDC,
+    font: HFONT,
+    color: COLORREF,
+    value: &str,
+    mut rect: RECT,
+    format: u32,
+) {
+    SelectObject(dc, font);
+    SetBkMode(dc, TRANSPARENT as i32);
+    SetTextColor(dc, color);
+    let mut value = wide(value);
+    DrawTextW(dc, value.as_mut_ptr(), -1, &mut rect, format);
+}
+
+unsafe fn set_text(hwnd: HWND, text: &str) {
+    SetWindowTextW(hwnd, wide(text).as_ptr());
+}
+
+unsafe fn get_text(hwnd: HWND) -> String {
+    let mut value = vec![0; GetWindowTextLengthW(hwnd) as usize + 1];
+    let written = GetWindowTextW(hwnd, value.as_mut_ptr(), value.len() as i32);
+    String::from_utf16_lossy(&value[..written.max(0) as usize])
+}
+
+unsafe fn index(hwnd: HWND, msg: u32) -> Option<usize> {
+    usize::try_from(SendMessageW(hwnd, msg, 0, 0)).ok()
+}
+
+unsafe fn combo_text(hwnd: HWND) -> String {
+    let Some(id) = index(hwnd, CB_GETCURSEL) else {
+        return String::new();
+    };
+    let length = SendMessageW(hwnd, CB_GETLBTEXTLEN, id, 0);
+    if length < 0 {
+        return String::new();
+    }
+    let mut text = vec![0; length as usize + 1];
+    SendMessageW(hwnd, CB_GETLBTEXT, id, text.as_mut_ptr() as LPARAM);
+    String::from_utf16_lossy(&text[..length as usize])
+}
+
+unsafe fn fill_combo(
+    control: HWND,
+    first: Option<&str>,
+    values: &[String],
+    selected: Option<&str>,
+) {
+    SendMessageW(control, CB_RESETCONTENT, 0, 0);
+    let mut choice = 0;
+    for (index, value) in first
+        .into_iter()
+        .chain(values.iter().map(String::as_str))
+        .enumerate()
+    {
+        SendMessageW(control, CB_ADDSTRING, 0, wide(value).as_ptr() as LPARAM);
+        if Some(value) == selected {
+            choice = index;
+        }
+    }
+    SendMessageW(control, CB_SETCURSEL, choice, 0);
+}
+
+unsafe fn copy(hwnd: HWND, text: &str) -> Result<()> {
+    let text = wide(text);
+    check(OpenClipboard(hwnd) != 0, "El portapapeles está ocupado")?;
+    let result = (|| {
+        check(EmptyClipboard() != 0, "No se pudo vaciar el portapapeles")?;
+        let data = GlobalAlloc(GMEM_MOVEABLE, size_of_val(text.as_slice()));
+        check(!data.is_null(), "No se pudo reservar memoria para copiar")?;
+        let ptr = GlobalLock(data).cast::<u16>();
+        if ptr.is_null() {
+            GlobalFree(data);
+            anyhow::bail!("No se pudo acceder a la memoria del portapapeles");
+        }
+        ptr.copy_from_nonoverlapping(text.as_ptr(), text.len());
+        GlobalUnlock(data);
+        if SetClipboardData(13, data).is_null() {
+            // CF_UNICODETEXT
+            GlobalFree(data);
+            anyhow::bail!("No se pudo copiar el comando");
+        }
+        Ok(())
+    })();
+    CloseClipboard();
+    result
+}
+
+fn check(ok: bool, message: &str) -> Result<()> {
+    if !ok {
+        return Err(std::io::Error::last_os_error()).with_context(|| message.to_owned());
+    }
+    Ok(())
+}
