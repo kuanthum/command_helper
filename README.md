@@ -12,7 +12,8 @@ cargo build --release --bins
 Mantené `command-helper.exe` y `cmdh.exe` en la misma carpeta. En la app, elegí **Configurar agente** y seleccioná el directorio raíz del proyecto. La app guarda las rutas de la CLI, la base y el proyecto en `COMMAND_HELPER_AGENT.md`. Indicá al agente que lea ese archivo al iniciar el trabajo. Repetí la configuración si movés los ejecutables o cambiás de base.
 
 - **Catálogo** agrupa por proyecto y categoría. La búsqueda incluye títulos, comandos, descripciones y etiquetas.
-- **Vista previa** muestra el texto efectivo. Cambiá el directorio, elegí un parámetro y editá su valor. **Guardar valores** conserva los campos para la próxima vez. Si el comando usa `project_root` como directorio, la carpeta guardada se comparte con las demás entradas de ese proyecto.
+- Escribí un nombre y pulsá **Crear categoría**. Seleccioná un comando y una categoría personalizada en el selector junto a **Agregar / quitar** para cambiar su pertenencia. Un comando puede estar en varias categorías. Para guardar el orden de la vista, vaciá la búsqueda y arrastrá las tarjetas.
+- **Vista previa** muestra el texto efectivo. Cambiá el directorio, elegí un parámetro y editá su valor. Al pulsar **Ejecutar**, la app recuerda los valores usados. **Guardar valores** también permite guardarlos sin ejecutar. Si el comando usa `project_root` como directorio, la carpeta guardada se comparte con las demás entradas de ese proyecto.
 - **Copiar** copia el comando resuelto, o la plantilla si todavía faltan valores. **Ejecutar** abre una terminal visible. La terminal muestra el código de salida y queda abierta para leer la salida.
 - **Historial** muestra hasta mil ejecuciones recientes en la ventana. `cmdh history --limit N` permite consultar más registros. Cada registro conserva el comando y el directorio efectivos.
 - **Cerrar la ventana** deja la app en la bandeja. Usá el icono de la bandeja para abrirla o su menú **Salir** para cerrar el proceso.

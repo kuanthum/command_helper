@@ -76,7 +76,17 @@ impl Store {
                 exit_code INTEGER, error TEXT
             );
             CREATE TABLE IF NOT EXISTS presets (entry_id TEXT PRIMARY KEY, data TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS project_roots (project TEXT PRIMARY KEY, path TEXT NOT NULL);",
+            CREATE TABLE IF NOT EXISTS project_roots (project TEXT PRIMARY KEY, path TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS custom_categories (name TEXT PRIMARY KEY, members TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS card_orders (scope TEXT PRIMARY KEY, entries TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS category_descriptions (
+                entry_id TEXT NOT NULL, category TEXT NOT NULL, custom INTEGER NOT NULL,
+                description TEXT NOT NULL, PRIMARY KEY (entry_id, category, custom)
+            );
+            CREATE TABLE IF NOT EXISTS console_queue (
+                run_id INTEGER PRIMARY KEY, session INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS console_queue_session ON console_queue(session, run_id);",
         )?;
         Ok(Self(conn))
     }
@@ -85,6 +95,32 @@ impl Store {
         Ok(self
             .0
             .query_row("PRAGMA data_version", [], |row| row.get(0))?)
+    }
+
+    pub fn queue_console_run(&self, session: i64, run_id: i64) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO console_queue VALUES (?1, ?2)",
+            params![run_id, session],
+        )?;
+        Ok(())
+    }
+
+    pub fn next_console_run(&self, session: i64) -> Result<Option<i64>> {
+        Ok(self
+            .0
+            .query_row(
+                "SELECT q.run_id FROM console_queue q JOIN runs r ON r.id = q.run_id
+             WHERE q.session = ?1 AND r.status = 'pending' ORDER BY q.run_id LIMIT 1",
+                [session],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn clear_console_run(&self, run_id: i64) -> Result<()> {
+        self.0
+            .execute("DELETE FROM console_queue WHERE run_id = ?1", [run_id])?;
+        Ok(())
     }
 
     pub fn put(&self, entry: &Entry) -> Result<()> {
@@ -110,6 +146,78 @@ impl Store {
         let mut query = self.0.prepare("SELECT project, path FROM project_roots")?;
         let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn category_description(
+        &self,
+        id: &str,
+        category: &str,
+        custom: bool,
+    ) -> Result<Option<String>> {
+        Ok(self.0.query_row(
+            "SELECT description FROM category_descriptions WHERE entry_id = ?1 AND category = ?2 AND custom = ?3",
+            params![id, category, custom], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub fn save_category_description(
+        &self,
+        id: &str,
+        category: &str,
+        custom: bool,
+        description: &str,
+    ) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO category_descriptions VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(entry_id, category, custom) DO UPDATE SET description = excluded.description",
+            params![id, category, custom, description],
+        )?;
+        Ok(())
+    }
+
+    pub fn custom_categories(&self) -> Result<std::collections::BTreeMap<String, Vec<String>>> {
+        let mut query = self
+            .0
+            .prepare("SELECT name, members FROM custom_categories")?;
+        let rows = query.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (name, members) = row?;
+            Ok((name, serde_json::from_str(&members)?))
+        })
+        .collect()
+    }
+
+    pub fn save_category(&self, name: &str, members: &[String]) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO custom_categories VALUES (?1, ?2) ON CONFLICT(name) DO UPDATE SET members = excluded.members",
+            params![name, serde_json::to_string(members)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn card_order(&self, scope: &str) -> Result<Vec<String>> {
+        let entries: Option<String> = self
+            .0
+            .query_row(
+                "SELECT entries FROM card_orders WHERE scope = ?1",
+                [scope],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(entries
+            .map(|value| serde_json::from_str(&value))
+            .transpose()?
+            .unwrap_or_default())
+    }
+
+    pub fn save_card_order(&self, scope: &str, entries: &[String]) -> Result<()> {
+        self.0.execute(
+            "INSERT INTO card_orders VALUES (?1, ?2) ON CONFLICT(scope) DO UPDATE SET entries = excluded.entries",
+            params![scope, serde_json::to_string(entries)?],
+        )?;
+        Ok(())
     }
 
     pub fn register_project(&self, name: &str, path: &str) -> Result<()> {

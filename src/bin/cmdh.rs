@@ -3,12 +3,13 @@ use std::{
     fs,
     io::{self, Read, Write},
     path::{Path, PathBuf},
+    process::Command,
 };
 
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use command_helper::{
-    execution::execute,
+    execution::{ConsoleMode, execute},
     import_example,
     store::{Store, data_path},
     template::{Entry, Resolved, Shell, validate_command},
@@ -68,7 +69,11 @@ enum Action {
     /// Muestra la ruta a la base de datos local.
     DataPath,
     #[command(hide = true)]
-    GuiRun { id: i64 },
+    GuiRun {
+        id: i64,
+        #[arg(long, value_enum, default_value = "pause")]
+        console: ConsoleMode,
+    },
 }
 
 #[derive(Args)]
@@ -240,7 +245,21 @@ fn dispatch(action: Action) -> Result<i32> {
             print_json(&store.history(limit.min(i64::MAX as usize), project.as_deref())?)?;
         }
         Action::ImportExample => println!("Comandos importados: {}", import_example(&mut store)?),
-        Action::GuiRun { id } => {
+        Action::GuiRun { id, console } => {
+            if matches!(console, ConsoleMode::Reuse) {
+                execute_console_run(&store, id)?;
+                loop {
+                    println!("Listo. Elegí otro comando en el catálogo y pulsá Ejecutar.");
+                    let next = loop {
+                        if let Some(next) = store.next_console_run(id)? {
+                            break next;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    };
+                    execute_console_run(&store, next)?;
+                    store.clear_console_run(next)?;
+                }
+            }
             let run = store.claim(id)?;
             println!(
                 "{} / {} / {}\n\n{}\n",
@@ -251,14 +270,51 @@ fn dispatch(action: Action) -> Result<i32> {
                 Ok(code) => println!("\nCódigo de salida: {code}"),
                 Err(error) => eprintln!("\n{error:#}"),
             }
-            print!("Presioná Enter para cerrar esta terminal.");
-            io::stdout().flush()?;
-            let _ = io::stdin().read_line(&mut String::new());
+            match console {
+                ConsoleMode::Interactive => {
+                    println!(
+                        "Consola interactiva en {}. Escribí exit para salir.",
+                        run.resolved.cwd
+                    );
+                    let mut shell = Command::new(run.resolved.shell.executable());
+                    shell.current_dir(&run.resolved.cwd);
+                    if matches!(run.resolved.shell, Shell::Bash) {
+                        shell.arg("-i");
+                    }
+                    if let Err(error) = shell.status() {
+                        eprintln!("No se pudo abrir el shell interactivo: {error}");
+                        wait_to_close()?;
+                    }
+                }
+                ConsoleMode::Pause => wait_to_close()?,
+                ConsoleMode::Close => {}
+                ConsoleMode::Reuse => unreachable!(),
+            }
             return result;
         }
         Action::DataPath => unreachable!(),
     }
     Ok(0)
+}
+
+fn execute_console_run(store: &Store, id: i64) -> Result<()> {
+    let run = store.claim(id)?;
+    println!(
+        "\n{} / {} / {}\n\n{}\n",
+        run.project, run.category, run.title, run.resolved.command
+    );
+    match execute(store, run.id, &run.resolved) {
+        Ok(code) => println!("\nCódigo de salida: {code}"),
+        Err(error) => eprintln!("\n{error:#}"),
+    }
+    Ok(())
+}
+
+fn wait_to_close() -> Result<()> {
+    print!("Presioná Enter para cerrar esta terminal.");
+    io::stdout().flush()?;
+    let _ = io::stdin().read_line(&mut String::new());
+    Ok(())
 }
 
 fn main() {

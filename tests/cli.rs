@@ -170,3 +170,58 @@ fn desktop_worker_executes_the_snapshot_once() {
     assert_eq!(runs[0]["resolved"]["command"], script);
     assert_eq!(runs[1]["exit_code"], -1);
 }
+
+#[test]
+fn reusable_console_worker_runs_queued_commands_in_order() {
+    let sandbox = Sandbox::new();
+    let db_path = sandbox.0.join("catalog.sqlite3");
+    let first = sandbox.json(&[
+        "record",
+        "--project",
+        "Local",
+        "--category",
+        "Verificación",
+        "--command",
+        "Set-Content -LiteralPath script.ps1 -Value primero",
+    ]);
+    let second = sandbox.json(&[
+        "record",
+        "--project",
+        "Local",
+        "--category",
+        "Verificación",
+        "--command",
+        "Add-Content -LiteralPath script.ps1 -Value segundo",
+    ]);
+    let first = first["run_id"].as_i64().unwrap();
+    let second = second["run_id"].as_i64().unwrap();
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.busy_timeout(std::time::Duration::from_secs(2)).unwrap();
+    db.execute(
+        "UPDATE runs SET status = 'pending' WHERE id IN (?1, ?2)",
+        [first, second],
+    )
+    .unwrap();
+    db.execute("INSERT INTO console_queue VALUES (?1, ?2)", [second, first])
+        .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_cmdh"))
+        .args(["gui-run", &first.to_string(), "--console", "reuse"])
+        .env("COMMAND_HELPER_DB", &db_path)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let completed = (0..100).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        db.query_row(
+            "SELECT status = 'success' FROM runs WHERE id = ?1",
+            [second],
+            |row| row.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    });
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(completed, "el segundo comando quedó pendiente");
+    let output = fs::read_to_string(sandbox.0.join("script.ps1")).unwrap();
+    assert_eq!(output.lines().collect::<Vec<_>>(), ["primero", "segundo"]);
+}

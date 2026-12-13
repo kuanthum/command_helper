@@ -97,3 +97,11 @@ fn run(resolved: &Resolved) -> Result<ExitStatus> {
         .status()
         .with_context(|| format!("No se pudo ejecutar {}", resolved.shell.executable()))
 }
+#[derive(Clone, Copy, Default, clap::ValueEnum)]
+pub enum ConsoleMode {
+    Interactive,
+    Reuse,
+    Close,
+    #[default]
+    Pause,
+}
