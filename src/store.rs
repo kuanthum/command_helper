@@ -6,7 +6,10 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::template::{Entry, Resolved};
+use crate::{
+    execution::ConsoleMode,
+    template::{Entry, Resolved},
+};
 
 pub struct Store(Connection);
 
@@ -14,6 +17,35 @@ pub struct Store(Connection);
 pub struct Preset {
     pub cwd: Option<String>,
     pub values: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub console_mode: Option<ConsoleMode>,
+}
+
+#[cfg(test)]
+mod preset_tests {
+    use super::*;
+
+    #[test]
+    fn console_preferences_round_trip_and_support_existing_presets() -> Result<()> {
+        let old: Preset = serde_json::from_str(r#"{"cwd":null,"values":{"flag":"on"}}"#)?;
+        assert_eq!(old.console_mode, None);
+        assert_eq!(old.values["flag"], "on");
+        for mode in [
+            ConsoleMode::Interactive,
+            ConsoleMode::Close,
+            ConsoleMode::Pause,
+            ConsoleMode::Reuse,
+        ] {
+            let preset = Preset {
+                console_mode: Some(mode),
+                ..old.clone()
+            };
+            let restored: Preset = serde_json::from_str(&serde_json::to_string(&preset)?)?;
+            assert_eq!(restored.console_mode, Some(mode));
+            assert_eq!(restored.values, old.values);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +111,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS project_roots (project TEXT PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS custom_categories (name TEXT PRIMARY KEY, members TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS card_orders (scope TEXT PRIMARY KEY, entries TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS card_colors (entry_id TEXT PRIMARY KEY, color TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS category_descriptions (
                 entry_id TEXT NOT NULL, category TEXT NOT NULL, custom INTEGER NOT NULL,
                 description TEXT NOT NULL, PRIMARY KEY (entry_id, category, custom)
@@ -210,6 +243,26 @@ impl Store {
             .map(|value| serde_json::from_str(&value))
             .transpose()?
             .unwrap_or_default())
+    }
+
+    pub fn card_colors(&self) -> Result<BTreeMap<String, String>> {
+        let mut query = self.0.prepare("SELECT entry_id, color FROM card_colors")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn save_card_color(&self, entry_id: &str, color: Option<&str>) -> Result<()> {
+        if let Some(color) = color {
+            self.0.execute(
+                "INSERT INTO card_colors VALUES (?1, ?2)
+                 ON CONFLICT(entry_id) DO UPDATE SET color = excluded.color",
+                params![entry_id, color],
+            )?;
+        } else {
+            self.0
+                .execute("DELETE FROM card_colors WHERE entry_id = ?1", [entry_id])?;
+        }
+        Ok(())
     }
 
     pub fn save_card_order(&self, scope: &str, entries: &[String]) -> Result<()> {

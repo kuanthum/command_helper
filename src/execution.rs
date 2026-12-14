@@ -97,7 +97,18 @@ fn run(resolved: &Resolved) -> Result<ExitStatus> {
         .status()
         .with_context(|| format!("No se pudo ejecutar {}", resolved.shell.executable()))
 }
-#[derive(Clone, Copy, Default, clap::ValueEnum)]
+#[derive(
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Debug,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum ConsoleMode {
     Interactive,
     Reuse,
