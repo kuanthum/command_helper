@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use command_helper::{
     execution::ConsoleMode,
     import_example,
-    store::{Preset, Run, Store, data_path},
+    store::{LIBRARY_PROJECT, Preset, Run, Store, data_path},
     template::{Entry, Resolved},
 };
 use windows_sys::Win32::{
@@ -108,6 +108,8 @@ const CARD_COLOR_MENU: usize = 128;
 const DEFAULT_CARD_COLOR: usize = 129;
 const CARD_COLOR_BASE: usize = 130;
 const NEW_COMMAND: usize = 142;
+const LIBRARY: usize = 143;
+const SAVE_LIBRARY: usize = 144;
 const NEXT_PARAMETERS: usize = 125;
 const PARAMETER_BASE: usize = 1000;
 const PARAMETERS_PER_PAGE: usize = 4;
@@ -127,6 +129,7 @@ struct Controls {
     actions_menu: HWND,
     card_color: HWND,
     new_command: HWND,
+    save_library: HWND,
     copy: HWND,
     run: HWND,
     console_mode: HWND,
@@ -171,6 +174,7 @@ struct App {
     project_roots: BTreeMap<String, String>,
     categories: Vec<String>,
     custom_categories: BTreeMap<String, Vec<String>>,
+    library_collections: Vec<String>,
     category_colors: BTreeMap<String, usize>,
     card_colors: BTreeMap<String, String>,
     native_category_count: usize,
@@ -178,6 +182,7 @@ struct App {
     drag_source: Option<usize>,
     description_target: Option<(String, String, bool)>,
     in_history: bool,
+    in_library: bool,
     selected: Option<usize>,
     parameter_fields: Vec<ParameterField>,
     parameter_page: usize,
@@ -249,6 +254,7 @@ unsafe fn start() -> Result<()> {
         project_roots: BTreeMap::new(),
         categories: Vec::new(),
         custom_categories: BTreeMap::new(),
+        library_collections: Vec::new(),
         category_colors: BTreeMap::new(),
         card_colors: BTreeMap::new(),
         native_category_count: 0,
@@ -256,6 +262,7 @@ unsafe fn start() -> Result<()> {
         drag_source: None,
         description_target: None,
         in_history: false,
+        in_library: false,
         selected: None,
         parameter_fields: Vec::new(),
         parameter_page: 0,
@@ -317,6 +324,7 @@ unsafe fn start() -> Result<()> {
             let list = state.controls.list;
             let has_results = !state.rows.is_empty();
             let description = state.controls.description;
+            let category_name = state.controls.category_name;
             drop(state);
             if message.wParam == b'F' as usize && GetKeyState(VK_CONTROL as i32) < 0 {
                 SetFocus(search);
@@ -333,6 +341,10 @@ unsafe fn start() -> Result<()> {
                     Ok(()) => state.report("Descripción guardada", false),
                     Err(error) => state.report(format!("{error:#}"), true),
                 }
+                continue;
+            }
+            if message.wParam == VK_RETURN as usize && message.hwnd == category_name {
+                app.borrow_mut().handle_command(NEW_CATEGORY, BN_CLICKED);
                 continue;
             }
         }
@@ -394,8 +406,38 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if let Ok(app) = state.try_borrow() {
             let anchor = app.controls.actions_menu;
             let in_history = app.in_history;
+            let in_library = app.in_library;
             drop(app);
-            show_actions_menu(hwnd, anchor, in_history);
+            show_actions_menu(hwnd, anchor, in_history, in_library);
+        }
+        return 0;
+    }
+    if msg == WM_COMMAND && wp == SAVE_LIBRARY {
+        let options = state
+            .try_borrow()
+            .ok()
+            .map(|app| (app.controls.save_library, app.library_collections.clone()));
+        if let Some((anchor, collections)) = options {
+            let menu = CreatePopupMenu();
+            if !menu.is_null() {
+                for (index, collection) in collections.iter().enumerate() {
+                    AppendMenuW(menu, MF_STRING, index + 1, wide(collection).as_ptr());
+                }
+                let command = track_anchored_menu(hwnd, anchor, menu);
+                if let Some(category) = command
+                    .checked_sub(1)
+                    .and_then(|index| collections.get(index))
+                    && let Ok(mut app) = state.try_borrow_mut()
+                {
+                    match app.save_to_library(category) {
+                        Ok(()) => app.report(
+                            format!("Guardado en Biblioteca personal / {category}"),
+                            false,
+                        ),
+                        Err(error) => app.report(format!("{error:#}"), true),
+                    }
+                }
+            }
         }
         return 0;
     }
@@ -540,16 +582,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 }
 
 impl App {
+    fn save_to_library(&mut self, category: &str) -> Result<()> {
+        let mut entry = self.entry().cloned().context("Seleccioná un comando")?;
+        entry.id = format!("library:{category}:{}", entry.id);
+        entry.project = LIBRARY_PROJECT.to_owned();
+        entry.category = category.to_owned();
+        self.store.add_library_entry(&entry, &self.preset)
+    }
+
     unsafe fn show_manual_entry(&mut self, entry: &Entry) -> Result<()> {
         self.in_history = false;
+        self.in_library = entry.project == LIBRARY_PROJECT;
         set_text(self.controls.search, "");
         self.reload(false)?;
-        fill_combo(
-            self.controls.project,
-            Some(ALL_PROJECTS),
-            &self.projects,
-            Some(&entry.project),
-        );
+        if !self.in_library {
+            fill_combo(
+                self.controls.project,
+                Some(ALL_PROJECTS),
+                &self.projects,
+                Some(&entry.project),
+            );
+        }
         self.fill_categories(Some(&entry.category));
         self.refresh_rows(Some(&entry.id), false);
         Ok(())
@@ -607,6 +660,9 @@ impl App {
             (MANAGE_CATEGORIES, BN_CLICKED) => {
                 self.managing_categories = !self.managing_categories;
                 self.layout();
+                if self.managing_categories {
+                    SetFocus(self.controls.category_name);
+                }
             }
             (EDIT_DIRECTORY, BN_CLICKED) => {
                 self.editing_directory = !self.editing_directory;
@@ -638,10 +694,13 @@ impl App {
                     self.update_value(field.name.clone(), value);
                 }
             }
-            (CATALOG | HISTORY, BN_CLICKED) => {
+            (CATALOG | HISTORY | LIBRARY, BN_CLICKED) => {
                 let in_history = id == HISTORY;
-                if self.in_history != in_history {
+                let in_library = id == LIBRARY;
+                if self.in_history != in_history || self.in_library != in_library {
                     self.in_history = in_history;
+                    self.in_library = in_library;
+                    self.managing_categories = false;
                     if let Err(error) = self.reload(false) {
                         self.report(format!("{error:#}"), true);
                     }
@@ -764,6 +823,7 @@ impl App {
             })
             .collect();
         self.custom_categories = self.store.custom_categories()?;
+        self.library_collections = self.store.library_collections()?;
         let membership = combo_text(self.controls.membership_category);
         let names: Vec<_> = self.custom_categories.keys().cloned().collect();
         fill_combo(
@@ -776,6 +836,7 @@ impl App {
         self.projects = unique(
             self.entries
                 .iter()
+                .filter(|entry| entry.project != LIBRARY_PROJECT)
                 .map(|entry| entry.project.as_str())
                 .chain(self.runs.iter().map(|run| run.project.as_str()))
                 .chain(self.project_roots.keys().map(String::as_str)),
@@ -793,12 +854,24 @@ impl App {
     }
 
     unsafe fn fill_categories(&mut self, selection: Option<&str>) {
+        if self.in_library {
+            self.categories.clone_from(&self.library_collections);
+            self.native_category_count = self.categories.len();
+            fill_combo(
+                self.controls.category,
+                Some("Todas las colecciones"),
+                &self.categories,
+                selection,
+            );
+            return;
+        }
         let project = index(self.controls.project, CB_GETCURSEL)
             .and_then(|id| id.checked_sub(1))
             .and_then(|id| self.projects.get(id));
         self.categories = unique(
             self.entries
                 .iter()
+                .filter(|entry| entry.project != LIBRARY_PROJECT)
                 .map(|entry| (&entry.project, entry.category.as_str()))
                 .chain(
                     self.runs
@@ -839,8 +912,12 @@ impl App {
             .and_then(|id| self.custom_categories.values().nth(id));
         let search = searchable(&get_text(self.controls.search));
         let matches = |name: &str, group: &str, fields: &[&str]| {
-            project.is_none_or(|value| value == name)
-                && category.is_none_or(|value| value == group)
+            (if self.in_library {
+                name == LIBRARY_PROJECT
+            } else {
+                (self.in_history || name != LIBRARY_PROJECT)
+                    && project.is_none_or(|value| value == name)
+            }) && category.is_none_or(|value| value == group)
                 && (search.is_empty()
                     || fields
                         .iter()
@@ -951,6 +1028,16 @@ impl App {
             combo_text(self.controls.membership_category)
         };
         ensure!(!name.is_empty(), "Indicá una categoría personalizada");
+        if self.in_library {
+            self.store.create_library_collection(&name)?;
+            set_text(self.controls.category_name, "");
+            self.managing_categories = false;
+            self.reload(false)?;
+            self.fill_categories(Some(&name));
+            self.refresh_rows(None, false);
+            self.report(format!("Colección creada · {name}"), false);
+            return Ok(());
+        }
         let mut members = self.store.custom_categories()?;
         let message = if create {
             ensure!(
@@ -991,7 +1078,11 @@ impl App {
         let category = index(self.controls.category, CB_GETCURSEL).and_then(|id| id.checked_sub(1));
         let custom = category.is_some_and(|id| id >= self.native_category_count);
         serde_json::json!([
-            project,
+            if self.in_library {
+                Some(LIBRARY_PROJECT)
+            } else {
+                project.map(String::as_str)
+            },
             category.and_then(|id| self.categories.get(id)),
             custom
         ])
@@ -1589,7 +1680,7 @@ Pasá credenciales y otros secretos mediante variables de entorno del shell y gu
     }
 }
 
-unsafe fn show_actions_menu(hwnd: HWND, anchor: HWND, in_history: bool) {
+unsafe fn show_actions_menu(hwnd: HWND, anchor: HWND, in_history: bool, in_library: bool) {
     let menu = CreatePopupMenu();
     if menu.is_null() {
         return;
@@ -1597,9 +1688,15 @@ unsafe fn show_actions_menu(hwnd: HWND, anchor: HWND, in_history: bool) {
     let checked = |active| if active { MF_CHECKED } else { MF_UNCHECKED };
     AppendMenuW(
         menu,
-        MF_STRING | checked(!in_history),
+        MF_STRING | checked(!in_history && !in_library),
         CATALOG,
         w!("Catálogo"),
+    );
+    AppendMenuW(
+        menu,
+        MF_STRING | checked(in_library),
+        LIBRARY,
+        w!("Biblioteca personal"),
     );
     AppendMenuW(
         menu,
@@ -1607,9 +1704,11 @@ unsafe fn show_actions_menu(hwnd: HWND, anchor: HWND, in_history: bool) {
         HISTORY,
         w!("Historial"),
     );
-    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-    AppendMenuW(menu, MF_STRING, SETUP, w!("Configurar agente"));
-    AppendMenuW(menu, MF_STRING, UNLINK, w!("Desasociar proyecto"));
+    if !in_library {
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, SETUP, w!("Configurar agente"));
+        AppendMenuW(menu, MF_STRING, UNLINK, w!("Desasociar proyecto"));
+    }
     let command = track_anchored_menu(hwnd, anchor, menu);
     if command != 0 {
         PostMessageW(hwnd, WM_COMMAND, command, 0);
@@ -1700,6 +1799,7 @@ impl Controls {
         let actions_menu = button(ACTIONS_MENU, "Menú de acciones");
         let card_color = button(CARD_COLOR_MENU, "Color de tarjeta");
         let new_command = button(NEW_COMMAND, "Nuevo comando");
+        let save_library = button(SAVE_LIBRARY, "Guardar en biblioteca");
         let project = combo(PROJECT);
         let search = edit(SEARCH, ES_AUTOHSCROLL as u32, fonts.body);
         let category = combo(CATEGORY);
@@ -1781,6 +1881,7 @@ impl Controls {
             actions_menu,
             card_color,
             new_command,
+            save_library,
             copy,
             run,
             console_mode,
@@ -1844,7 +1945,7 @@ impl App {
         if self.in_history {
             285
         } else if self.managing_categories {
-            386
+            if self.in_library { 372 } else { 386 }
         } else {
             316
         }
@@ -1930,11 +2031,16 @@ impl App {
         place(self.controls.card_color, col + content - 154, 146, 154, 28);
         visible(self.controls.card_color, catalog_item);
         place(self.controls.project, width - 326, 41, 240, 220);
+        visible(self.controls.project, !self.in_library);
         place(self.controls.search, 30, 150, right - 32, 32);
         place(self.controls.category, 30, 211, right - 32, 220);
         place(self.controls.manage_categories, 30, 249, right - 32, 29);
         visible(self.controls.manage_categories, !self.in_history);
-        let manage_caption = if self.managing_categories {
+        let manage_caption = if self.in_library && self.managing_categories {
+            "Cancelar nueva colección"
+        } else if self.in_library {
+            "Nueva colección"
+        } else if self.managing_categories {
             "Ocultar gestión de categorías"
         } else {
             "Gestionar categorías"
@@ -1950,8 +2056,21 @@ impl App {
             right - 32,
             height - list_top - 38,
         );
-        place(self.controls.category_name, 30, 284, right - 170, 28);
-        place(self.controls.new_category, right - 132, 283, 130, 30);
+        let category_form_y = if self.in_library { 308 } else { 284 };
+        place(
+            self.controls.category_name,
+            30,
+            category_form_y,
+            right - 170,
+            28,
+        );
+        place(
+            self.controls.new_category,
+            right - 132,
+            category_form_y - 1,
+            130,
+            30,
+        );
         place(self.controls.membership_category, 30, 320, right - 170, 190);
         place(self.controls.membership, right - 132, 319, 130, 30);
         for control in [
@@ -1960,7 +2079,22 @@ impl App {
             self.controls.membership_category,
             self.controls.membership,
         ] {
-            visible(control, !self.in_history && self.managing_categories);
+            visible(
+                control,
+                !self.in_history
+                    && self.managing_categories
+                    && (!self.in_library
+                        || control == self.controls.category_name
+                        || control == self.controls.new_category),
+            );
+        }
+        let create_caption = if self.in_library {
+            "Crear colección"
+        } else {
+            "Crear categoría"
+        };
+        if get_text(self.controls.new_category) != create_caption {
+            set_text(self.controls.new_category, create_caption);
         }
         let path_width = if self.in_history {
             content
@@ -2020,6 +2154,8 @@ impl App {
             27,
         );
         place(self.controls.save, col, height - 107, 148, 39);
+        place(self.controls.save_library, col, height - 137, 175, 27);
+        visible(self.controls.save_library, catalog_item && !self.in_library);
         let copy_x = if catalog_item {
             width - 297
         } else {
@@ -2148,7 +2284,9 @@ impl App {
             LINE,
         );
         label(
-            if self.in_history {
+            if self.in_library {
+                "Biblioteca personal"
+            } else if self.in_history {
                 "Historial de ejecuciones"
             } else {
                 "Catálogo de comandos"
@@ -2157,7 +2295,9 @@ impl App {
             64,
             width - 340,
         );
-        label("Proyecto", width - 390, 41, 60);
+        if !self.in_library {
+            label("Proyecto", width - 390, 41, 60);
+        }
         label("Buscar", 30, 124, right - 32);
         draw_text(
             dc,
@@ -2167,7 +2307,16 @@ impl App {
             area(30, 124, right - 32, 21),
             LINE | DT_RIGHT,
         );
-        label("Categoría", 30, 187, right - 32);
+        label(
+            if self.in_library {
+                "Colección"
+            } else {
+                "Categoría"
+            },
+            30,
+            187,
+            right - 32,
+        );
         rounded(
             dc,
             area(29, 149, right - 30, 34),
@@ -2180,6 +2329,22 @@ impl App {
                 BORDER
             },
         );
+        if self.managing_categories && !self.in_history {
+            let y = if self.in_library {
+                label("Nombre de la colección", 30, 283, right - 32);
+                308
+            } else {
+                284
+            };
+            rounded(
+                dc,
+                area(29, y - 1, right - 168, 30),
+                4,
+                self.dpi,
+                INPUT,
+                MUTED,
+            );
+        }
         let total = self.rows.len();
         let heading = match (self.in_history, total) {
             (true, 1) => "1 ejecución".to_owned(),

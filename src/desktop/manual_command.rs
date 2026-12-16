@@ -1,5 +1,5 @@
 use super::*;
-use command_helper::template::Shell;
+use command_helper::template::{Shell, command_parameters};
 
 const PROJECT_FIELD: usize = 201;
 const CATEGORY_FIELD: usize = 202;
@@ -13,6 +13,7 @@ const CANCEL_COMMAND: usize = IDCANCEL as usize;
 const SHELLS: [Shell; 4] = [Shell::Powershell, Shell::Pwsh, Shell::Cmd, Shell::Bash];
 
 pub(super) struct Draft {
+    library: bool,
     dpi: i32,
     projects: Vec<String>,
     categories: Vec<String>,
@@ -36,17 +37,46 @@ impl Draft {
                 .and_then(|index| app.categories.get(index))
                 .cloned()
                 .unwrap_or_else(|| "General".into());
-            Self {
+            let mut draft = Self {
+                library: app.in_library,
                 dpi: app.dpi,
                 projects: app.projects.clone(),
                 categories: unique(app.entries.iter().map(|entry| entry.category.as_str())),
-                suggested_directory: app.project_roots.get(&project).cloned().unwrap_or_default(),
+                suggested_directory: default_directory(&app.project_roots, &project),
                 roots: app.project_roots.clone(),
                 project,
                 category,
+            };
+            if draft.library {
+                draft.projects = vec![LIBRARY_PROJECT.into()];
+                draft.project = LIBRARY_PROJECT.into();
+                draft.suggested_directory = default_directory(&draft.roots, LIBRARY_PROJECT);
+                draft.categories.clone_from(&app.library_collections);
+                if !draft.categories.contains(&draft.category) {
+                    draft.category = draft.categories[0].clone();
+                }
             }
+            draft
         }
     }
+}
+
+fn default_directory(roots: &BTreeMap<String, String>, project: &str) -> String {
+    roots
+        .get(project)
+        .filter(|path| project != LIBRARY_PROJECT && Path::new(path).is_dir())
+        .cloned()
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .ok()
+                .filter(|path| Path::new(path).is_absolute() && Path::new(path).is_dir())
+        })
+        .or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .and_then(|path| path.into_os_string().into_string().ok())
+        })
+        .unwrap_or_else(|| "C:\\".into())
 }
 
 struct Dialog {
@@ -228,15 +258,25 @@ impl Dialog {
             Some(&self.draft.project),
         );
         set_text(project, &self.draft.project);
+        if self.draft.library {
+            EnableWindow(project, 0);
+        }
         label("Categoría", 319, 19, 277);
-        let category = combo(CATEGORY_FIELD, 319, 40, 277, CBS_DROPDOWN as u32);
+        let style = if self.draft.library {
+            CBS_DROPDOWNLIST
+        } else {
+            CBS_DROPDOWN
+        };
+        let category = combo(CATEGORY_FIELD, 319, 40, 277, style as u32);
         fill_combo(
             category,
             None,
             &self.draft.categories,
             Some(&self.draft.category),
         );
-        set_text(category, &self.draft.category);
+        if !self.draft.library {
+            set_text(category, &self.draft.category);
+        }
         label("Título (opcional)", 24, 79, 399);
         edit(TITLE_FIELD, "", 24, 100, 390);
         label("Shell", 432, 79, 164);
@@ -247,7 +287,7 @@ impl Dialog {
             &SHELLS.map(|shell| shell.executable().to_owned()),
             None,
         );
-        label("Directorio de trabajo", 24, 139, 572);
+        label("Directorio de trabajo (opcional)", 24, 139, 572);
         edit(
             DIRECTORY_FIELD,
             &self.draft.suggested_directory,
@@ -266,7 +306,16 @@ impl Dialog {
             128,
             27,
         );
-        label("Comando", 24, 199, 572);
+        label(
+            if self.draft.library {
+                "Comando · Usá {{nombre}} para un parámetro"
+            } else {
+                "Comando"
+            },
+            24,
+            199,
+            572,
+        );
         control(
             COMMAND_FIELD,
             w!("EDIT"),
@@ -312,8 +361,7 @@ impl Dialog {
         let control = GetDlgItem(hwnd, DIRECTORY_FIELD as i32);
         let current = get_text(control);
         if current.is_empty() || current == self.draft.suggested_directory {
-            self.draft.suggested_directory =
-                self.draft.roots.get(project).cloned().unwrap_or_default();
+            self.draft.suggested_directory = default_directory(&self.draft.roots, project);
             set_text(control, &self.draft.suggested_directory);
         }
     }
@@ -321,11 +369,27 @@ impl Dialog {
     unsafe fn save(&self, hwnd: HWND) -> Result<Entry> {
         let text = |id| get_text(GetDlgItem(hwnd, id));
         let command = text(COMMAND_FIELD as i32).replace("\r\n", "\n");
+        let variables = if self.draft.library {
+            command_parameters(&command)
+        } else {
+            BTreeMap::new()
+        };
         let title = text(TITLE_FIELD as i32);
+        let project = text(PROJECT_FIELD as i32).trim().to_owned();
+        let cwd = text(DIRECTORY_FIELD as i32).trim().to_owned();
+        let cwd = if cwd.is_empty() {
+            default_directory(&self.draft.roots, &project)
+        } else {
+            cwd
+        };
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(),
-            project: text(PROJECT_FIELD as i32).trim().into(),
-            category: text(CATEGORY_FIELD as i32).trim().into(),
+            project,
+            category: if self.draft.library {
+                combo_text(GetDlgItem(hwnd, CATEGORY_FIELD as i32))
+            } else {
+                text(CATEGORY_FIELD as i32).trim().into()
+            },
             title: if title.trim().is_empty() {
                 command
                     .lines()
@@ -343,12 +407,23 @@ impl Dialog {
                 .and_then(|index| SHELLS.get(index).copied())
                 .unwrap_or_default(),
             command,
-            cwd: text(DIRECTORY_FIELD as i32).trim().into(),
-            template: false,
-            variables: BTreeMap::new(),
+            cwd,
+            template: !variables.is_empty(),
+            variables,
             tags: Vec::new(),
         };
         entry.validate()?;
+        if self.draft.library {
+            ensure!(
+                self.draft.categories.contains(&entry.category),
+                "Elegí una colección de la biblioteca"
+            );
+        } else {
+            ensure!(
+                entry.project != LIBRARY_PROJECT,
+                "Creá este comando desde la Biblioteca personal"
+            );
+        }
         ensure!(
             Path::new(&entry.cwd).is_absolute(),
             "Ingresá una ruta absoluta para el directorio de trabajo"

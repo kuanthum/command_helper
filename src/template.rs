@@ -58,6 +58,13 @@ pub struct Variable {
     pub choices: Vec<String>,
 }
 
+pub fn command_parameters(command: &str) -> BTreeMap<String, Variable> {
+    PLACEHOLDER
+        .captures_iter(command)
+        .map(|capture| (capture[1].to_owned(), Variable::default()))
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {

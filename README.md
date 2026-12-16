@@ -20,6 +20,14 @@ Mantené `command-helper.exe` y `cmdh.exe` en la misma carpeta. En la app, eleg�
 
 El primer inicio carga 38 comandos de [COMANDOS_example.md](COMANDOS_example.md). Elegí la carpeta real de Lyric Voice Sync antes de ejecutarlos. Si tus agentes ya crearon entradas, `cmdh import-example` agrega el ejemplo de forma explícita sin reemplazar entradas existentes.
 
+## Biblioteca personal
+
+Para agregar una colección como Docker, abrí la Biblioteca personal y elegí **Nueva colección**. Una vez creada, aparece en el selector de colecciones, en **Nuevo comando** y en **Guardar en biblioteca**.
+
+Abrí **Biblioteca personal** desde el menú de acciones. Las colecciones PostgreSQL, Linux y Windows están disponibles aunque todavía no tengan comandos. Desde el catálogo, usá **Guardar en biblioteca** y elegí una colección. La copia conserva la plantilla y los valores actuales, que luego podés editar desde la biblioteca.
+
+También podés usar **Nuevo comando** dentro de la biblioteca. Escribí marcadores como `{{base}}` en el comando para crear campos editables.
+
 ## Integración con agentes
 
 Al configurar un agente, la app registra el proyecto, guarda su carpeta y lo selecciona en el catálogo. El proyecto aparece en el filtro aunque todavía no tenga comandos.

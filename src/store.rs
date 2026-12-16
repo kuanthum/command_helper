@@ -12,6 +12,8 @@ use crate::{
 };
 
 pub struct Store(Connection);
+pub const LIBRARY_PROJECT: &str = "Biblioteca personal";
+const DEFAULT_LIBRARY_COLLECTIONS: [&str; 3] = ["PostgreSQL", "Linux", "Windows"];
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Preset {
@@ -110,6 +112,7 @@ impl Store {
             CREATE TABLE IF NOT EXISTS presets (entry_id TEXT PRIMARY KEY, data TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS project_roots (project TEXT PRIMARY KEY, path TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS custom_categories (name TEXT PRIMARY KEY, members TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS library_collections (name TEXT PRIMARY KEY COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS card_orders (scope TEXT PRIMARY KEY, entries TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS card_colors (entry_id TEXT PRIMARY KEY, color TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS category_descriptions (
@@ -153,6 +156,49 @@ impl Store {
     pub fn clear_console_run(&self, run_id: i64) -> Result<()> {
         self.0
             .execute("DELETE FROM console_queue WHERE run_id = ?1", [run_id])?;
+        Ok(())
+    }
+
+    pub fn library_collections(&self) -> Result<Vec<String>> {
+        let mut collections = DEFAULT_LIBRARY_COLLECTIONS.map(str::to_owned).to_vec();
+        let mut query = self
+            .0
+            .prepare("SELECT name FROM library_collections ORDER BY name COLLATE NOCASE")?;
+        let rows = query.query_map([], |row| row.get(0))?;
+        for name in rows {
+            collections.push(name?);
+        }
+        Ok(collections)
+    }
+
+    pub fn create_library_collection(&self, name: &str) -> Result<()> {
+        let name = name.trim();
+        ensure!(
+            !name.is_empty() && !name.contains('\0'),
+            "Ingresá un nombre de colección válido"
+        );
+        ensure!(
+            !self
+                .library_collections()?
+                .iter()
+                .any(|existing| existing.to_lowercase() == name.to_lowercase()),
+            "Ya existe una colección con ese nombre"
+        );
+        self.0
+            .execute("INSERT INTO library_collections (name) VALUES (?1)", [name])?;
+        Ok(())
+    }
+
+    pub fn add_library_entry(&mut self, entry: &Entry, preset: &Preset) -> Result<()> {
+        let tx = self.0.transaction()?;
+        write_entry(&tx, entry, false)?;
+        if tx.changes() != 0 {
+            tx.execute(
+                "INSERT INTO presets VALUES (?1, ?2)",
+                params![entry.id, serde_json::to_string(preset)?],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -304,7 +350,7 @@ impl Store {
         preset
             .values
             .retain(|name, _| entry.variables.contains_key(name));
-        if entry.variables.contains_key("project_root") {
+        if entry.project != LIBRARY_PROJECT && entry.variables.contains_key("project_root") {
             let root: Option<String> = self
                 .0
                 .query_row(
@@ -323,7 +369,8 @@ impl Store {
     pub fn save_preset(&mut self, entry: &Entry, preset: &Preset) -> Result<()> {
         let tx = self.0.transaction()?;
         let mut preset = preset.clone();
-        if entry.variables.contains_key("project_root")
+        if entry.project != LIBRARY_PROJECT
+            && entry.variables.contains_key("project_root")
             && let Some(root) = preset.values.remove("project_root")
         {
             tx.execute(
