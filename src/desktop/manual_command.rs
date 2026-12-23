@@ -21,6 +21,7 @@ pub(super) struct Draft {
     project: String,
     category: String,
     suggested_directory: String,
+    original: Option<Entry>,
 }
 
 impl Draft {
@@ -39,6 +40,7 @@ impl Draft {
                 .unwrap_or_else(|| "General".into());
             let mut draft = Self {
                 library: app.in_library,
+                original: None,
                 dpi: app.dpi,
                 projects: app.projects.clone(),
                 categories: unique(app.entries.iter().map(|entry| entry.category.as_str())),
@@ -58,6 +60,13 @@ impl Draft {
             }
             draft
         }
+    }
+
+    pub(super) fn edit(&mut self, entry: Entry) {
+        self.project.clone_from(&entry.project);
+        self.category.clone_from(&entry.category);
+        self.suggested_directory.clone_from(&entry.cwd);
+        self.original = Some(entry);
     }
 }
 
@@ -184,7 +193,15 @@ unsafe extern "system" fn dialog_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 impl Dialog {
     unsafe fn initialize(&self, hwnd: HWND) {
-        set_text(hwnd, "Nuevo comando");
+        let original = self.draft.original.as_ref();
+        set_text(
+            hwnd,
+            if original.is_some() {
+                "Editar comando"
+            } else {
+                "Nuevo comando"
+            },
+        );
         let dpi = self.draft.dpi;
         let mut bounds = rect(dpi, 0, 0, 620, 518);
         AdjustWindowRectEx(
@@ -258,7 +275,7 @@ impl Dialog {
             Some(&self.draft.project),
         );
         set_text(project, &self.draft.project);
-        if self.draft.library {
+        if self.draft.library || original.is_some() {
             EnableWindow(project, 0);
         }
         label("Categoría", 319, 19, 277);
@@ -278,24 +295,30 @@ impl Dialog {
             set_text(category, &self.draft.category);
         }
         label("Título (opcional)", 24, 79, 399);
-        edit(TITLE_FIELD, "", 24, 100, 390);
+        edit(
+            TITLE_FIELD,
+            original.map_or("", |entry| entry.title.as_str()),
+            24,
+            100,
+            390,
+        );
         label("Shell", 432, 79, 164);
         let shell = combo(SHELL_FIELD, 432, 100, 164, CBS_DROPDOWNLIST as u32);
         fill_combo(
             shell,
             None,
             &SHELLS.map(|shell| shell.executable().to_owned()),
-            None,
+            original.map(|entry| entry.shell.executable()),
         );
         label("Directorio de trabajo (opcional)", 24, 139, 572);
-        edit(
+        let directory = edit(
             DIRECTORY_FIELD,
             &self.draft.suggested_directory,
             24,
             160,
             432,
         );
-        control(
+        let choose_directory = control(
             CHOOSE_DIRECTORY,
             w!("BUTTON"),
             "Elegir carpeta",
@@ -306,8 +329,12 @@ impl Dialog {
             128,
             27,
         );
+        if original.is_some() {
+            EnableWindow(directory, 0);
+            EnableWindow(choose_directory, 0);
+        }
         label(
-            if self.draft.library {
+            if self.draft.library || original.is_some_and(|entry| entry.template) {
                 "Comando · Usá {{nombre}} para un parámetro"
             } else {
                 "Comando"
@@ -316,10 +343,13 @@ impl Dialog {
             199,
             572,
         );
+        let command_text = original.map_or_else(String::new, |entry| {
+            entry.command.replace("\r\n", "\n").replace('\n', "\r\n")
+        });
         control(
             COMMAND_FIELD,
             w!("EDIT"),
-            "",
+            &command_text,
             WS_BORDER
                 | WS_TABSTOP
                 | WS_VSCROLL
@@ -369,12 +399,49 @@ impl Dialog {
     unsafe fn save(&self, hwnd: HWND) -> Result<Entry> {
         let text = |id| get_text(GetDlgItem(hwnd, id));
         let command = text(COMMAND_FIELD as i32).replace("\r\n", "\n");
+        let title = text(TITLE_FIELD as i32);
+        let category = if self.draft.library {
+            combo_text(GetDlgItem(hwnd, CATEGORY_FIELD as i32))
+        } else {
+            text(CATEGORY_FIELD as i32).trim().into()
+        };
+        if self.draft.library {
+            ensure!(
+                self.draft.categories.contains(&category),
+                "Elegí una colección de la biblioteca"
+            );
+        }
+        if let Some(original) = &self.draft.original {
+            let mut entry = original.clone();
+            entry.command = command;
+            entry.category = category;
+            if !title.trim().is_empty() {
+                entry.title = title.trim().to_owned();
+            }
+            entry.shell = index(GetDlgItem(hwnd, SHELL_FIELD as i32), CB_GETCURSEL)
+                .and_then(|index| SHELLS.get(index).copied())
+                .unwrap_or(original.shell);
+            if original.template || self.draft.library {
+                let mut variables = command_parameters(&entry.command);
+                if original.template {
+                    variables.extend(command_parameters(&entry.cwd));
+                }
+                for (name, variable) in &mut variables {
+                    if let Some(previous) = original.variables.get(name) {
+                        *variable = previous.clone();
+                    }
+                }
+                entry.template = !variables.is_empty();
+                entry.variables = variables;
+            }
+            self.store.put(&entry)?;
+            return Ok(entry);
+        }
         let variables = if self.draft.library {
             command_parameters(&command)
         } else {
             BTreeMap::new()
         };
-        let title = text(TITLE_FIELD as i32);
         let project = text(PROJECT_FIELD as i32).trim().to_owned();
         let cwd = text(DIRECTORY_FIELD as i32).trim().to_owned();
         let cwd = if cwd.is_empty() {
@@ -385,11 +452,7 @@ impl Dialog {
         let entry = Entry {
             id: uuid::Uuid::new_v4().to_string(),
             project,
-            category: if self.draft.library {
-                combo_text(GetDlgItem(hwnd, CATEGORY_FIELD as i32))
-            } else {
-                text(CATEGORY_FIELD as i32).trim().into()
-            },
+            category,
             title: if title.trim().is_empty() {
                 command
                     .lines()
@@ -413,12 +476,7 @@ impl Dialog {
             tags: Vec::new(),
         };
         entry.validate()?;
-        if self.draft.library {
-            ensure!(
-                self.draft.categories.contains(&entry.category),
-                "Elegí una colección de la biblioteca"
-            );
-        } else {
+        if !self.draft.library {
             ensure!(
                 entry.project != LIBRARY_PROJECT,
                 "Creá este comando desde la Biblioteca personal"

@@ -56,11 +56,12 @@ const ACCENT: COLORREF = rgb(105, 232, 197);
 const ICON_BACKGROUND: COLORREF = rgb(30, 63, 69);
 const INK: COLORREF = rgb(11, 35, 39);
 const ERROR: COLORREF = rgb(255, 173, 166);
-const CONSOLE_MODES: [(ConsoleMode, &str, &str); 4] = [
+const CONSOLE_MODES: [(ConsoleMode, &str, &str); 5] = [
     (ConsoleMode::Interactive, "Seguir en consola", "interactive"),
     (ConsoleMode::Close, "Cerrar al terminar", "close"),
     (ConsoleMode::Pause, "Esperar Enter", "pause"),
     (ConsoleMode::Reuse, "Reutilizar consola", "reuse"),
+    (ConsoleMode::Warp, "Abrir en Warp", "close"),
 ];
 const CARD_PALETTE: [(&str, PCWSTR, COLORREF); 12] = [
     ("blue", w!("Azul"), rgb(117, 174, 255)),
@@ -110,6 +111,7 @@ const CARD_COLOR_BASE: usize = 130;
 const NEW_COMMAND: usize = 142;
 const LIBRARY: usize = 143;
 const SAVE_LIBRARY: usize = 144;
+const EDIT_COMMAND: usize = 145;
 const NEXT_PARAMETERS: usize = 125;
 const PARAMETER_BASE: usize = 1000;
 const PARAMETERS_PER_PAGE: usize = 4;
@@ -129,6 +131,7 @@ struct Controls {
     actions_menu: HWND,
     card_color: HWND,
     new_command: HWND,
+    edit_command: HWND,
     save_library: HWND,
     copy: HWND,
     run: HWND,
@@ -379,17 +382,29 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     let Some(state) = state.as_ref() else {
         return DefWindowProcW(hwnd, msg, wp, lp);
     };
-    if msg == WM_COMMAND && wp == NEW_COMMAND {
-        let draft = state
-            .try_borrow()
-            .ok()
-            .map(|app| manual_command::Draft::new(&app));
+    if msg == WM_COMMAND && matches!(wp, NEW_COMMAND | EDIT_COMMAND) {
+        let editing = wp == EDIT_COMMAND;
+        let draft = state.try_borrow().ok().and_then(|app| {
+            let mut draft = manual_command::Draft::new(&app);
+            if editing {
+                draft.edit(app.entry()?.clone());
+            }
+            Some(draft)
+        });
         if let Some(draft) = draft {
             let result = manual_command::show(hwnd, draft);
             if let Ok(mut app) = state.try_borrow_mut() {
                 match result {
                     Ok(Some(entry)) => {
-                        if let Err(error) = app.show_manual_entry(&entry) {
+                        let same_category = app
+                            .entry()
+                            .is_some_and(|old| old.category == entry.category);
+                        let refresh = if editing && same_category {
+                            app.reload(true)
+                        } else {
+                            app.show_manual_entry(&entry)
+                        };
+                        if let Err(error) = refresh {
                             app.report(format!("Comando guardado. {error:#}"), true);
                         } else {
                             app.report("Comando guardado", false);
@@ -1410,7 +1425,13 @@ impl App {
             .iter()
             .find(|item| item.0 == mode)
             .map_or("interactive", |item| item.2);
-        let message = if mode == ConsoleMode::Reuse
+        let message = if mode == ConsoleMode::Warp {
+            if let Err(error) = self.open_in_warp(&helper, &resolved.cwd, id) {
+                self.store.finish(id, None, Some(&format!("{error:#}")))?;
+                return Err(error);
+            }
+            "Enviado a Warp"
+        } else if mode == ConsoleMode::Reuse
             && let Some((session, _)) = self.reusable_console.as_ref()
         {
             if let Err(error) = self.store.queue_console_run(*session, id) {
@@ -1441,6 +1462,57 @@ impl App {
                 format!("{message} · ejecución #{id}. No se guardaron los valores: {error:#}"),
                 true,
             ),
+        }
+        Ok(())
+    }
+
+    unsafe fn open_in_warp(&self, helper: &Path, cwd: &str, id: i64) -> Result<()> {
+        let app_data = std::env::var_os("APPDATA").context("No se encontró APPDATA")?;
+        let directory = Path::new(&app_data)
+            .join("warp")
+            .join("Warp")
+            .join("data")
+            .join("tab_configs");
+        std::fs::create_dir_all(&directory).context("No se pudo preparar la pestaña de Warp")?;
+        let stem = format!("command_helper_{}", uuid::Uuid::new_v4().simple());
+        let config = directory.join(format!("{stem}.toml"));
+        let quote = |path: &Path| {
+            format!(
+                "'{}'",
+                path.to_string_lossy()
+                    .replace('\'', "''")
+                    .replace('‘', "‘‘")
+                    .replace('’', "’’")
+            )
+        };
+        let command = format!(
+            "Remove-Item -LiteralPath {} -ErrorAction SilentlyContinue; $env:COMMAND_HELPER_DB = {}; & {} gui-run {id} --console close",
+            quote(&config),
+            quote(&data_path()?),
+            quote(helper),
+        );
+        let document = format!(
+            "name = \"Command Helper\"\n[[panes]]\nid = \"main\"\ntype = \"terminal\"\nshell = \"powershell.exe\"\ndirectory = {}\ncommands = [{}]\n",
+            serde_json::to_string(cwd)?,
+            serde_json::to_string(&command)?,
+        );
+        std::fs::write(&config, document)
+            .context("No se pudo escribir la pestaña temporal de Warp")?;
+        let uri = wide(&format!("warp://tab_config/{stem}"));
+        let result = ShellExecuteW(
+            self.hwnd,
+            w!("open"),
+            uri.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+        if result as isize <= 32 {
+            let _ = std::fs::remove_file(&config);
+            anyhow::bail!(
+                "Windows no pudo abrir Warp. Revisá que Warp esté instalado (código {})",
+                result as isize
+            );
         }
         Ok(())
     }
@@ -1799,6 +1871,7 @@ impl Controls {
         let actions_menu = button(ACTIONS_MENU, "Menú de acciones");
         let card_color = button(CARD_COLOR_MENU, "Color de tarjeta");
         let new_command = button(NEW_COMMAND, "Nuevo comando");
+        let edit_command = button(EDIT_COMMAND, "Editar comando");
         let save_library = button(SAVE_LIBRARY, "Guardar en biblioteca");
         let project = combo(PROJECT);
         let search = edit(SEARCH, ES_AUTOHSCROLL as u32, fonts.body);
@@ -1881,6 +1954,7 @@ impl Controls {
             actions_menu,
             card_color,
             new_command,
+            edit_command,
             save_library,
             copy,
             run,
@@ -2154,8 +2228,11 @@ impl App {
             27,
         );
         place(self.controls.save, col, height - 107, 148, 39);
-        place(self.controls.save_library, col, height - 137, 175, 27);
+        place(self.controls.save_library, col, height - 137, 150, 27);
         visible(self.controls.save_library, catalog_item && !self.in_library);
+        let edit_x = if self.in_library { col } else { col + 157 };
+        place(self.controls.edit_command, edit_x, height - 137, 120, 27);
+        visible(self.controls.edit_command, catalog_item);
         let copy_x = if catalog_item {
             width - 297
         } else {

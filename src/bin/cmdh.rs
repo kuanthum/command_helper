@@ -287,7 +287,7 @@ fn dispatch(action: Action) -> Result<i32> {
                     }
                 }
                 ConsoleMode::Pause => wait_to_close()?,
-                ConsoleMode::Close => {}
+                ConsoleMode::Close | ConsoleMode::Warp => {}
                 ConsoleMode::Reuse => unreachable!(),
             }
             return result;

@@ -110,6 +110,7 @@ fn run(resolved: &Resolved) -> Result<ExitStatus> {
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ConsoleMode {
+    Warp,
     Interactive,
     Reuse,
     Close,
